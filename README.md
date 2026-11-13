@@ -53,7 +53,7 @@ valores de desarrollo el arranque avisa exactamente qué queda roto.
 apps/api            api-core — monolito modular NestJS (identity, herd, health, repro, dashboard, sync)
 apps/web            Aplicación web Next.js con el design system "Cowinance UI"
 apps/mobile         App móvil offline-first (Expo / React Native + expo-router)
-packages/db         Modelo de datos canónico: DDL PostgreSQL de 140 tablas
+packages/db         Modelo de datos canónico: DDL PostgreSQL de 143 tablas
 packages/sync-core  Motor de sync: HLC, changesets, merge determinista + suite de simulación
 docs/               Especificación completa (14 documentos .docx)
 ```
@@ -507,7 +507,7 @@ se propagan por pull a dispositivos vía **changesets de origen servidor** ([ADR
 - **Login con JWT** (access 15 min + refresh 7 días con **rotación y detección de reuso**): el emisor dev
   vive en la API con el mismo shape de claims que un IdP OIDC (en producción se reemplaza por
   Keycloak/Auth0 cambiando solo la clave de verificación del interceptor).
-- **RLS activa y forzada** en 142 tablas de dominio (`apps/api/src/db/rls.ts` es la fuente única):
+- **RLS activa y forzada** en 143 tablas de dominio (`apps/api/src/db/rls.ts` es la fuente única):
   cada request corre en una transacción con `SET LOCAL app.tenant_id`; sin contexto, cero filas.
   Verificado con dos tenants (`cowinance@gmail.com / cowinance` — Grupo La Esperanza;
   `maria@elsaman.com / saman1234` — El Samán): cada uno ve solo su hato y el acceso cruzado por id
