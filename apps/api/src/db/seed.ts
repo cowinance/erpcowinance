@@ -1,6 +1,6 @@
 import type { TxHandle } from './driver';
 import { hashPassword } from '../common/passwords';
-import { polygonAreaHa } from '@cowinance/domain';
+import { polygonAreaHa, metrosPorGradoLat, metrosPorGradoLon } from '@cowinance/domain';
 import { countryDefaults } from '../modules/identity/country-defaults';
 
 /** Lo único que el seed necesita de la base: correr consultas. Así sirve tanto sobre PGlite (dev)
@@ -281,9 +281,27 @@ export async function seedDemo(db: Queryable) {
   );
 
   // ── Potreros y lotes ──────────────────────────────────────────────────
-  // boundary: polígono esquemático (GeoJSON) en unidades de mapa local;
-  // en producción es PostGIS geography con coordenadas reales (Fase 2: dibujo sobre tiles)
-  const poly = (pts: number[][]) => JSON.stringify({ type: 'Polygon', coordinates: [pts] });
+  /**
+   * `boundary` es GeoJSON con coordenadas WGS84 reales (ADR-0018).
+   *
+   * Las formas de abajo son las del croquis original de la finca demo, que estaba dibujado en
+   * unidades de un lienzo de 1000×700 a 3 m por unidad. Se **transponen** a un lugar real —los
+   * llanos de Guárico, que es donde el seed sitúa la finca— conservando la geometría y, por lo
+   * tanto, las superficies. Así el demo sigue viéndose igual pero ahora cae sobre la Tierra y
+   * puede dibujarse sobre una imagen satelital.
+   *
+   * El eje vertical se INVIERTE: en un lienzo la `y` crece hacia abajo y la latitud crece hacia el
+   * norte. Sin invertirlo la finca demo quedaría reflejada de norte a sur.
+   */
+  const ESQUINA_NO = { lon: -67.42, lat: 8.62 }; // esquina noroeste de la finca demo
+  const M_POR_UNIDAD = 3;
+  const mLon = metrosPorGradoLon(ESQUINA_NO.lat);
+  const mLat = metrosPorGradoLat(ESQUINA_NO.lat);
+  const aGeo = ([x, y]: number[]) => [
+    ESQUINA_NO.lon + (x * M_POR_UNIDAD) / mLon,
+    ESQUINA_NO.lat - (y * M_POR_UNIDAD) / mLat,
+  ];
+  const poly = (pts: number[][]) => JSON.stringify({ type: 'Polygon', coordinates: [pts.map(aGeo)] });
   const paddockDefs: [string, number, string, string][] = [
     ['Potrero Norte', 120, 'natural', poly([[25, 25], [390, 20], [405, 255], [35, 275]])],
     ['Potrero Laguna', 95, 'natural', poly([[410, 18], [975, 35], [952, 262], [422, 252]])],

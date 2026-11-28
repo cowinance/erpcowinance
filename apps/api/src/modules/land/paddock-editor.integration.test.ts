@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { metrosPorGradoLat, metrosPorGradoLon } from '@cowinance/domain';
 import { DbService } from '../../db/db.service';
 import { SyncVersionStore } from '../sync/registry/sync-version.store';
 import { ServerOriginChangesetWriter } from '../sync/registry/server-origin-changeset.writer';
@@ -20,7 +21,21 @@ describe('LandService — editor de potreros', () => {
   let farmId: string;
   let speciesId: string;
 
-  const square = (s: number) => ({ type: 'Polygon', coordinates: [[[0, 0], [s, 0], [s, s], [0, s]]] });
+  /**
+   * Un cuadrado de `ladoM` METROS, en coordenadas WGS84 reales sobre los llanos venezolanos
+   * (ADR-0018). Antes estas pruebas usaban unidades de un lienzo abstracto; el dominio ahora las
+   * rechaza por caer fuera del rango terrestre, que es justamente para lo que está esa guarda.
+   */
+  const LON = -67.5;
+  const LAT = 8.5;
+  const square = (ladoM: number) => {
+    const dLat = ladoM / metrosPorGradoLat(LAT);
+    const dLon = ladoM / metrosPorGradoLon(LAT);
+    return {
+      type: 'Polygon',
+      coordinates: [[[LON, LAT], [LON + dLon, LAT], [LON + dLon, LAT + dLat], [LON, LAT + dLat]]],
+    };
+  };
 
   beforeAll(async () => {
     originalCwd = process.cwd();
@@ -40,17 +55,17 @@ describe('LandService — editor de potreros', () => {
   });
 
   it('crea un potrero con forma y deriva la superficie del polígono', async () => {
-    const p: any = await land.createPaddock({ name: 'Editor 1', pasture_type: 'natural', boundary: square(100) });
-    expect(p.area_ha).toBe(9); // 100×100 u² × 3² m²/u² = 9 ha
+    const p: any = await land.createPaddock({ name: 'Editor 1', pasture_type: 'natural', boundary: square(300) });
+    expect(p.area_ha).toBe(9); // 300 m × 300 m = 90.000 m² = 9 ha
     expect(p.boundary.coordinates[0]).toHaveLength(4);
     const list: any[] = await land.paddocks();
     expect(list.some((x) => x.id === p.id && x.boundary?.coordinates?.length)).toBe(true);
   });
 
   it('editar la forma re-deriva la superficie; editar props no la toca', async () => {
-    const p: any = await land.createPaddock({ name: 'Editor 2', boundary: square(100) });
-    const bigger: any = await land.updatePaddock(p.id, { boundary: square(200) });
-    expect(bigger.area_ha).toBe(36); // 200×200 × 9 = 36 ha
+    const p: any = await land.createPaddock({ name: 'Editor 2', boundary: square(300) });
+    const bigger: any = await land.updatePaddock(p.id, { boundary: square(600) });
+    expect(bigger.area_ha).toBe(36); // 600 m × 600 m = 36 ha
     const renamed: any = await land.updatePaddock(p.id, { name: 'Editor 2 bis', pasture_type: 'alfalfa' });
     expect(renamed.name).toBe('Editor 2 bis');
     expect(renamed.area_ha).toBe(36); // sin tocar la forma, el área queda
@@ -61,7 +76,7 @@ describe('LandService — editor de potreros', () => {
     // la edición dejaba pisarlo después, y las dos versiones convivían sin que nada las comparara:
     // 500 ha declaradas sobre un polígono de 9. De ese número salen la carga del mapa y los kg/ha
     // del rendimiento, así que la que mandaba era la escrita a mano.
-    const p: any = await land.createPaddock({ name: 'DER dibujado', boundary: square(100), area_ha: 999 });
+    const p: any = await land.createPaddock({ name: 'DER dibujado', boundary: square(300), area_ha: 999 });
     expect(p.area_ha, 'al crear, el dibujo ya le ganaba al número mandado').toBe(9);
 
     await expect(land.updatePaddock(p.id, { area_ha: 500 })).rejects.toMatchObject({

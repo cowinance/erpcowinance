@@ -26,6 +26,7 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | [DT-11](#dt-11) | 48 documentos de sprint sin índice ni estado | Baja | Chico |
 | [DT-12](#dt-12) | 14 especificaciones en `.docx` dentro del repositorio | Baja | Medio |
 | [DT-13](#dt-13) | `vitest` crítico: arreglarlo es un salto mayor | Baja | Medio |
+| [DT-14](#dt-14) | El DDL declara 9 columnas `geography` que nunca llegan a la base | Media | Medio |
 
 ---
 
@@ -238,6 +239,35 @@ de ataque exige ejecutar el runner contra código hostil. La severidad nominal n
 real en este proyecto.
 
 Está anotado para que la decisión sea explícita y no un olvido.
+
+---
+
+<a id="dt-14"></a>
+
+## DT-14 · El DDL declara 9 columnas `geography` que nunca llegan a la base
+
+`packages/db/cowinance_schema.sql` declara `geography(Point,4326)` y `geography(Polygon,4326)` en
+**9 columnas** —`farms.location`, `paddocks.boundary`, posiciones de dispositivos, zonas y otras— y
+dos `CREATE EXTENSION`, incluido `postgis`.
+
+**`loadSchemaSql()` descarta las extensiones y convierte todas esas columnas a `jsonb`. Siempre, no
+solo en PGlite.** Comprobado contra la base del entorno de control: `boundary` es `jsonb` y la
+única extensión instalada es `plpgsql`.
+
+Consecuencias:
+
+- El esquema canónico **afirma algo que nunca ocurre**. Quien lo lea para entender el modelo de
+  datos va a creer que hay tipos espaciales.
+- `docker-compose.prod.yml` usa `imresamu/postgis:17-3.5`, elegida explícitamente «porque el DDL
+  canónico usa tipos geography», para sostener una afirmación que el código anula.
+
+**No es urgente** —nada se rompe, y `jsonb` es suficiente para lo que el sistema hace— pero es una
+divergencia entre lo declarado y lo real, que es exactamente la clase de cosa que hace perder una
+tarde cuando alguien la descubre.
+
+El [ADR-0018](../adr/0018-coordenadas-geograficas-reales.md) resolvió el caso de `paddocks` con una
+decisión explícita. Las otras ocho columnas siguen sin decidir: o el DDL dice `jsonb`, o se activa
+PostGIS de verdad.
 
 ---
 
