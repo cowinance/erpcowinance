@@ -1,13 +1,15 @@
 'use client';
 
 /**
- * Editor de mapas de la finca (D3 · Mapas y GPS). Sobre un canvas SVG esquemático (offline, sin tiles),
+ * Editor de mapas de la finca (D3 · Mapas y GPS). Sobre un SVG en coordenadas WGS84 reales (ADR-0018),
  * permite VER los potreros (relleno por ocupación/carga), DIBUJAR uno nuevo (click para agregar
  * vértices), EDITAR su forma (arrastrar vértices, insertar/borrar) y editar propiedades / borrar. La
  * superficie se mide en vivo por shoelace (misma escala que el dominio: 1 unidad = 3 m). En producción
  * el mismo `boundary` es PostGIS geography sobre tiles reales.
  */
 import { useMemo, useRef, useState } from 'react';
+import { polygonAreaHa } from '@cowinance/domain';
+import { calcularVista, type Vista } from './proyeccion';
 import { useRouter } from 'next/navigation';
 import { API_URL, authHeaders, apiErrorTitle } from '@/lib/api';
 import { MoveRight, MapPin, Pencil, Plus, Trash2, Check, X, Undo2 } from 'lucide-react';
@@ -28,7 +30,6 @@ interface Paddock {
 
 type Metric = 'cabezas' | 'carga';
 type Mode = 'view' | 'draw' | 'edit';
-const METERS_PER_UNIT = 3;
 const PASTURES = ['natural', 'alfalfa', 'raigrás', 'feedlot', 'otra'];
 
 function fillFor(value: number, max: number): string {
@@ -42,19 +43,26 @@ function centroid(pts: number[][]): [number, number] {
   const n = pts.length || 1;
   return [pts.reduce((s, p) => s + p[0], 0) / n, pts.reduce((s, p) => s + p[1], 0) / n];
 }
-function pathOf(pts: number[][]): string {
-  return pts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt[0]},${pt[1]}`).join(' ') + ' Z';
+/** Dibuja el anillo convirtiendo cada vértice de lon/lat a coordenadas del SVG. */
+function pathOf(pts: number[][], v: Vista): string {
+  return pts.map((pt, i) => { const [x, y] = v.aSvg(pt); return `${i === 0 ? 'M' : 'L'}${x},${y}`; }).join(' ') + ' Z';
 }
-/** Superficie en ha (shoelace + escala del canvas). Espejo de `polygonAreaHa` del dominio. */
+/**
+ * Superficie en vivo mientras se dibuja. Usa la MISMA función que el servidor va a usar al
+ * guardar: antes había acá una copia de la fórmula, marcada como «espejo de polygonAreaHa», y una
+ * copia de una regla que cambia es exactamente como las dos se separan.
+ *
+ * Devuelve 0 mientras el contorno todavía no es un polígono válido —menos de 3 puntos, lados que
+ * se cruzan, superficie nula— porque esto corre en cada clic y un error a medio dibujar no es un
+ * error: es un dibujo sin terminar.
+ */
 function areaHa(ring: number[][]): number {
   if (ring.length < 3) return 0;
-  let acc = 0;
-  for (let i = 0; i < ring.length; i++) {
-    const [x1, y1] = ring[i];
-    const [x2, y2] = ring[(i + 1) % ring.length];
-    acc += x1 * y2 - x2 * y1;
+  try {
+    return polygonAreaHa(ring);
+  } catch {
+    return 0;
   }
-  return Math.round((Math.abs(acc) / 2) * METERS_PER_UNIT * METERS_PER_UNIT / 10000 * 100) / 100;
 }
 
 const PURPOSE: Record<string, string> = { breeding: 'Cría', fattening: 'Engorde', dairy: 'Lechería', weaning: 'Recría', quarantine: 'Cuarentena', hospital: 'Hospital' };
@@ -75,6 +83,17 @@ export function FarmMap({ paddocks, lots }: { paddocks: Paddock[]; lots: any[] }
   const [newPasture, setNewPasture] = useState('natural');
   // Edición de la forma de un potrero existente
   const [editRing, setEditRing] = useState<number[][]>([]);
+
+  /**
+   * El encuadre sale SOLO de los potreros guardados, no del borrador.
+   *
+   * Si dependiera también de lo que se está dibujando, el mapa se reencuadraría con cada clic y el
+   * dibujo se movería bajo el cursor. Queda fijo durante toda la sesión de dibujo.
+   */
+  const vista = useMemo(
+    () => calcularVista(paddocks.map((p) => p.boundary?.coordinates?.[0] ?? [])),
+    [paddocks],
+  );
   const dragIdx = useRef<number | null>(null);
 
   const selected = paddocks.find((p) => p.id === selectedId) ?? null;
@@ -82,11 +101,12 @@ export function FarmMap({ paddocks, lots }: { paddocks: Paddock[]; lots: any[] }
   const max = useMemo(() => Math.max(...paddocks.map(valueOf), 0.001), [paddocks, metric]);
   const movableLots = lots.filter((l) => selected && !selected.lots.some((sl) => sl.id === l.id));
 
-  function toSvg(clientX: number, clientY: number): [number, number] {
+  /** Dónde cayó el puntero, en longitud y latitud. */
+  function aLonLat(clientX: number, clientY: number): [number, number] {
     const r = svgRef.current!.getBoundingClientRect();
-    const x = Math.round(Math.max(0, Math.min(1000, ((clientX - r.left) / r.width) * 1000)));
-    const y = Math.round(Math.max(0, Math.min(700, ((clientY - r.top) / r.height) * 700)));
-    return [x, y];
+    const x = ((clientX - r.left) / r.width) * vista.ancho;
+    const y = ((clientY - r.top) / r.height) * vista.alto;
+    return vista.aLonLat(x, y);
   }
 
   async function call(method: string, path: string, body?: any): Promise<any | null> {
@@ -109,7 +129,7 @@ export function FarmMap({ paddocks, lots }: { paddocks: Paddock[]; lots: any[] }
   // ── Dibujo ───────────────────────────────────────────────────────────
   function onCanvasClick(e: React.MouseEvent) {
     if (mode !== 'draw') return;
-    setDraft((d) => [...d, toSvg(e.clientX, e.clientY)]);
+    setDraft((d) => [...d, aLonLat(e.clientX, e.clientY)]);
   }
   async function finishDraw() {
     if (draft.length < 3 || !newName.trim()) return;
@@ -124,14 +144,16 @@ export function FarmMap({ paddocks, lots }: { paddocks: Paddock[]; lots: any[] }
   }
   function onPointerMove(e: React.PointerEvent) {
     if (mode !== 'edit' || dragIdx.current == null) return;
-    const [x, y] = toSvg(e.clientX, e.clientY);
+    const [x, y] = aLonLat(e.clientX, e.clientY);
     setEditRing((r) => r.map((pt, i) => (i === dragIdx.current ? [x, y] : pt)));
   }
   function insertVertex(i: number) {
     setEditRing((r) => {
       const a = r[i];
       const b = r[(i + 1) % r.length];
-      const mid = [Math.round((a[0] + b[0]) / 2), Math.round((a[1] + b[1]) / 2)];
+      // SIN redondear: en el lienzo viejo los vértices eran enteros, pero acá son grados —
+      // redondear a entero movería el vértice cientos de kilómetros.
+      const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
       const next = [...r];
       next.splice(i + 1, 0, mid);
       return next;
@@ -166,8 +188,25 @@ export function FarmMap({ paddocks, lots }: { paddocks: Paddock[]; lots: any[] }
               {liveArea > 0 && <span className="ml-2 tnum text-brand">≈ {liveArea} ha</span>}
             </div>
           )}
+          {/*
+            El botón de dibujar se deshabilita sin ningún potrero ya dibujado: el mapa no tendría
+            referencia geográfica, el lienzo estaría vacío y cada clic caería en un lugar
+            arbitrario de la Tierra. Eso no produce un potrero, produce un polígono en el océano.
+
+            El primer potrero de una finca necesita una imagen satelital de fondo sobre la que
+            calcar. Hasta que esté, se dice por qué — un botón gris sin explicación invita a
+            tocarlo y a preguntar qué pasa.
+          */}
           {mode === 'view' ? (
-            <Button size="sm" onClick={() => { setMode('draw'); setDraft([]); setSelectedId(null); }} className="gap-1"><Plus size={14} /> Dibujar potrero</Button>
+            <Button
+              size="sm"
+              disabled={!vista.hayReferencia}
+              title={vista.hayReferencia ? undefined : 'Para dibujar el primer potrero hace falta el mapa satelital de fondo'}
+              onClick={() => { setMode('draw'); setDraft([]); setSelectedId(null); }}
+              className="gap-1"
+            >
+              <Plus size={14} /> Dibujar potrero
+            </Button>
           ) : (
             <div className="flex gap-1.5">
               {mode === 'draw' && <Button size="sm" variant="secondary" disabled={!draft.length} onClick={() => setDraft((d) => d.slice(0, -1))} className="gap-1"><Undo2 size={14} /> Deshacer</Button>}
@@ -179,7 +218,7 @@ export function FarmMap({ paddocks, lots }: { paddocks: Paddock[]; lots: any[] }
 
         <svg
           ref={svgRef}
-          viewBox="0 0 1000 700"
+          viewBox={vista.viewBox}
           className="w-full rounded-md"
           style={{ background: 'var(--bg-canvas)', cursor: mode === 'draw' ? 'crosshair' : 'default', touchAction: 'none' }}
           onClick={onCanvasClick}
@@ -191,12 +230,12 @@ export function FarmMap({ paddocks, lots }: { paddocks: Paddock[]; lots: any[] }
           {paddocks.map((p) => {
             if (!p.boundary?.coordinates?.[0] || (mode === 'edit' && p.id === selectedId)) return null;
             const pts = p.boundary.coordinates[0];
-            const [cx, cy] = centroid(pts);
+            const [cx, cy] = vista.aSvg(centroid(pts));
             const isSelected = p.id === selectedId;
             const dim = mode !== 'view';
             return (
               <g key={p.id} onClick={() => mode === 'view' && setSelectedId(isSelected ? null : p.id)} style={{ cursor: mode === 'view' ? 'pointer' : 'default', opacity: dim ? 0.4 : 1 }}>
-                <path d={pathOf(pts)} fill={fillFor(valueOf(p), max)} stroke={isSelected ? 'var(--accent)' : 'var(--border-strong)'} strokeWidth={isSelected ? 3 : 1.5} strokeDasharray={p.animal_count === 0 ? '6 4' : undefined} />
+                <path d={pathOf(pts, vista)} fill={fillFor(valueOf(p), max)} stroke={isSelected ? 'var(--accent)' : 'var(--border-strong)'} strokeWidth={isSelected ? 3 : 1.5} strokeDasharray={p.animal_count === 0 ? '6 4' : undefined} />
                 <text x={cx} y={cy - 6} textAnchor="middle" fontSize="15" fontWeight="600" fill="var(--text-primary)">{p.name}</text>
                 <text x={cx} y={cy + 12} textAnchor="middle" fontSize="12" fill="var(--text-secondary)">{p.animal_count > 0 ? (metric === 'cabezas' ? `${p.animal_count} cab.` : `${p.stocking_rate} cab/ha`) : 'vacío'}</text>
                 <text x={cx} y={cy + 28} textAnchor="middle" fontSize="11" fill="var(--text-tertiary)">{p.area_ha ? `${p.area_ha} ha` : ''}</text>
@@ -207,9 +246,9 @@ export function FarmMap({ paddocks, lots }: { paddocks: Paddock[]; lots: any[] }
           {/* Borrador de dibujo */}
           {mode === 'draw' && draft.length > 0 && (
             <g>
-              <path d={draft.length >= 3 ? pathOf(draft) : draft.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt[0]},${pt[1]}`).join(' ')} fill="rgba(46,125,91,0.2)" stroke="var(--accent)" strokeWidth={2} strokeDasharray="4 3" />
+              <path d={draft.length >= 3 ? pathOf(draft, vista) : draft.map((pt, i) => { const [x, y] = vista.aSvg(pt); return `${i === 0 ? 'M' : 'L'}${x},${y}`; }).join(' ')} fill="rgba(46,125,91,0.2)" stroke="var(--accent)" strokeWidth={2} strokeDasharray="4 3" />
               {draft.map((pt, i) => (
-                <circle key={i} cx={pt[0]} cy={pt[1]} r={6} fill="var(--accent)" stroke="white" strokeWidth={2} />
+                <circle key={i} cx={vista.aSvg(pt)[0]} cy={vista.aSvg(pt)[1]} r={6} fill="var(--accent)" stroke="white" strokeWidth={2} />
               ))}
             </g>
           )}
@@ -217,19 +256,19 @@ export function FarmMap({ paddocks, lots }: { paddocks: Paddock[]; lots: any[] }
           {/* Edición de forma: vértices arrastrables + puntos medios para insertar */}
           {mode === 'edit' && editRing.length > 0 && (
             <g>
-              <path d={pathOf(editRing)} fill="rgba(46,125,91,0.2)" stroke="var(--accent)" strokeWidth={2} />
+              <path d={pathOf(editRing, vista)} fill="rgba(46,125,91,0.2)" stroke="var(--accent)" strokeWidth={2} />
               {editRing.map((pt, i) => {
                 const b = editRing[(i + 1) % editRing.length];
-                const mid = [(pt[0] + b[0]) / 2, (pt[1] + b[1]) / 2];
+                const [mx, my] = vista.aSvg([(pt[0] + b[0]) / 2, (pt[1] + b[1]) / 2]);
                 return (
-                  <circle key={`m${i}`} cx={mid[0]} cy={mid[1]} r={4} fill="white" stroke="var(--accent)" strokeWidth={1.5} style={{ cursor: 'copy' }} onClick={(e) => { e.stopPropagation(); insertVertex(i); }} />
+                  <circle key={`m${i}`} cx={mx} cy={my} r={4} fill="white" stroke="var(--accent)" strokeWidth={1.5} style={{ cursor: 'copy' }} onClick={(e) => { e.stopPropagation(); insertVertex(i); }} />
                 );
               })}
               {editRing.map((pt, i) => (
                 <circle
                   key={i}
-                  cx={pt[0]}
-                  cy={pt[1]}
+                  cx={vista.aSvg(pt)[0]}
+                  cy={vista.aSvg(pt)[1]}
                   r={8}
                   fill="var(--accent)"
                   stroke="white"
