@@ -27,6 +27,8 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | [DT-12](#dt-12) | 14 especificaciones en `.docx` dentro del repositorio | Baja | Medio |
 | [DT-13](#dt-13) | `vitest` crítico: arreglarlo es un salto mayor | Baja | Medio |
 | [DT-14](#dt-14) | El DDL declara 9 columnas `geography` que nunca llegan a la base | Media | Medio |
+| [DT-15](#dt-15) | `roles` no se puede aislar sin tocar el login | Baja | Medio |
+| [DT-16](#dt-16) | Borrar una organización publicaría su catálogo privado | Baja | Chico |
 
 ---
 
@@ -268,6 +270,63 @@ tarde cuando alguien la descubre.
 El [ADR-0018](../adr/0018-coordenadas-geograficas-reales.md) resolvió el caso de `paddocks` con una
 decisión explícita. Las otras ocho columnas siguen sin decidir: o el DDL dice `jsonb`, o se activa
 PostGIS de verdad.
+
+---
+
+<a id="dt-15"></a>
+
+## DT-15 · `roles` no se puede aislar sin tocar el login
+
+**Medición: 2 de diciembre de 2026.** Siete tablas declaraban `tenant_id` en el esquema canónico y
+no estaban en `RLS_TABLES`. Seis quedaron resueltas: cinco son catálogos con base común y ahora
+llevan su propia política (`SHARED_CATALOG_TABLES` en `apps/api/src/db/rls.ts`), y
+`user_role_assignments` ya tenía su decisión escrita en la migración 0008. Queda una.
+
+`roles` tiene `tenant_id` **nullable** —los 6 roles de sistema son globales y la columna existe para
+permitir roles a medida por finca— y **no lleva ninguna política**. No puede llevarla:
+`AuthService.assignmentsOf` y `assignmentOf` hacen `JOIN roles` durante el login, que es justo el
+momento en que todavía no se sabe de qué finca es el usuario. Con cualquier política filtrante, un
+rol a medida quedaría invisible en ese JOIN, la fila se caería y el usuario pasaría a «no tenés
+acceso».
+
+**Por qué es Baja y no Media.** Hoy *todos* los roles son globales, así que no hay nada que filtrar y
+no hay fuga real. El problema es la forma: la tabla está abierta, y el día que alguien use los roles
+a medida —la función para la que la columna es nullable— aparecen las dos caras a la vez, un rol de
+una finca visible desde otra y un login que se rompería si se intentara cerrar.
+
+**Qué lo resolvería:** resolver el tenant sin tocar `roles` (leer `user_role_assignments` primero y
+el rol después, ya con contexto), y entonces `roles` entra en `SHARED_CATALOG_TABLES` como los demás
+catálogos con base común. Es un cambio en el camino de login, que es el más delicado del sistema:
+no se hace de paso.
+
+El motivo está escrito en `RLS_EXEMPT_TABLES`, al lado de la tabla, no solo acá.
+
+---
+
+<a id="dt-16"></a>
+
+## DT-16 · Borrar una organización publicaría su catálogo privado
+
+Los seis catálogos con `tenant_id` nullable —`roles`, `breeds`, `diagnoses`, `courses`,
+`exchange_rates`, `market_prices`— tienen la FK así:
+
+```sql
+FOREIGN KEY ("tenant_id") REFERENCES "organizations" ("id") ON DELETE SET NULL
+```
+
+En esas tablas `tenant_id IS NULL` no significa «huérfano»: significa **base común, visible por
+todas las fincas**. O sea que borrar una organización no borra ni desvincula su catálogo privado:
+lo **promueve** a la base común. Las razas y los diagnósticos que una finca escribió pasarían a
+aparecer en el desplegable de todos los demás clientes.
+
+**Hoy es latente, no activo:** nada en el código hace `DELETE FROM organizations` (comprobado con
+grep sobre `apps`, `packages` y `scripts`); el panel de plataforma suspende y cancela, no borra. La
+nueva política de catálogo compartido tampoco lo frena, porque el `SET NULL` lo hace el motor al
+resolver la FK, no una consulta de la app.
+
+**Qué lo resolvería:** `ON DELETE CASCADE` en esas seis FKs (si la finca se va, su catálogo propio
+se va con ella), que es lo que la semántica de la columna pide. Es una migración chica; lo que no
+es chico es decidir si borrar una organización debe existir como operación.
 
 ---
 
