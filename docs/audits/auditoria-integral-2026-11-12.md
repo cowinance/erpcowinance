@@ -197,7 +197,19 @@ demás referencia.
 El número de tablas con RLS aparecía como **142** en el README, **150** en la auditoría de
 noviembre y **140** en comentarios del código.
 
-La fuente única —`RLS_TABLES` en `apps/api/src/db/rls.ts`— tiene **143**.
+La fuente única —`RLS_TABLES` en `apps/api/src/db/rls.ts`— tiene **142**.
+
+> **Corrección del 2 de diciembre de 2026.** Esta auditoría dijo 143 y mandó a corregir el README
+> de 142 a 143, es decir, REEMPLAZÓ el número correcto por uno equivocado. El conteo se hizo
+> contando cadenas entre comillas y una de ellas —`'push_worker'`— está dentro de un comentario.
+> Medido de nuevo de dos maneras independientes: `RLS_TABLES.length`, que es lo que la propia API
+> escribe en su log al arrancar, da **142**; contar las líneas del arreglo, también. El esquema
+> canónico declara **143 tablas**, que es un número distinto y de otra cosa: 131 tienen
+> `tenant_id`, 12 son catálogos globales.
+>
+> El hallazgo se confirma a sí mismo de la peor manera: la corrección tenía el mismo defecto que
+> lo que corregía —un número sin medición reproducible— y por eso duró dos semanas en cuatro
+> documentos.
 
 **Por qué importa más de lo que parece.** No es el número: es que tres documentos afirmaran con
 seguridad algo que ninguno había contado. Un dato sin procedencia envejece sin avisar y, cuando
@@ -315,7 +327,7 @@ Solo documentación y organización. **Ningún cambio de código, ninguna migrac
 | `docs/planning/roadmap.md` *(nuevo)* | Seis etapas, sin fechas inventadas |
 | `docs/planning/technical-debt.md` *(nuevo)* | 13 deudas con evidencia, y lo que parece deuda y no lo es |
 | `docs/audits/auditoria-integral-2026-11-12.md` *(nuevo)* | Este documento |
-| `README.md` *(modificado)* | Corrección de A-7: 142 → 143 tablas, en dos lugares |
+| `README.md` *(modificado)* | Corrección de A-7: 142 → 143 tablas, en dos lugares — **revertida el 2-12-2026: el número correcto era 142** |
 
 ---
 

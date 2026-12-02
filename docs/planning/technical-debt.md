@@ -27,6 +27,7 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | [DT-12](#dt-12) | 14 especificaciones en `.docx` dentro del repositorio | Baja | Medio |
 | [DT-13](#dt-13) | `vitest` crítico: arreglarlo es un salto mayor | Baja | Medio |
 | [DT-14](#dt-14) | El DDL declara 9 columnas `geography` que nunca llegan a la base | Media | Medio |
+| [DT-15](#dt-15) | 7 tablas con `tenant_id` fuera de `RLS_TABLES`, sin razón escrita | **Alta** | Chico |
 
 ---
 
@@ -271,11 +272,41 @@ PostGIS de verdad.
 
 ---
 
+<a id="dt-15"></a>
+
+## DT-15 · 7 tablas con `tenant_id` fuera de `RLS_TABLES`, sin razón escrita
+
+Medido el 2 de diciembre de 2026 cruzando el esquema canónico contra `RLS_TABLES`:
+
+- El DDL declara **143 tablas**; **131** tienen columna `tenant_id`.
+- `RLS_TABLES` tiene **142 entradas**.
+- **7 tablas con `tenant_id` no están en la lista:** `roles`, `user_role_assignments`,
+  `exchange_rates`, `breeds`, `diagnoses`, `market_prices`, `courses`.
+
+AGENTS.md dice, sin matices, que «una tabla nueva con `tenant_id` va a esa lista; si no, queda sin
+aislar». Pero el propio AGENTS.md también dice que los catálogos extensibles por tenant —razas,
+diagnósticos— llevan `tenant_id` NULLABLE a propósito, donde NULL es la base común: ésos NO pueden
+tener la política estándar, porque filtraría la base común de todo el mundo.
+
+**Lo que NO se verificó, y por eso esto es una tarea y no un hallazgo:** si las otras cinco están
+en el mismo caso, si sus consultas filtran por tenant a mano, o si alguna quedó afuera por olvido.
+Son dos cosas muy distintas y desde acá no se distinguen.
+
+Hace falta: leer cómo se consulta cada una, y después o agregarla a la lista, o escribir **en
+`rls.ts`** por qué no va. Hoy la ausencia de una tabla en esa lista no se distingue de un
+descuido, y es la clase de descuido que no rompe nada visible: produce una fuga entre clientes.
+
+`npm run verify:rls` no lo detecta: comprueba que las tablas de la lista estén aisladas, no que la
+lista esté completa. Una verificación que lo cubriera —toda tabla con `tenant_id` o está en la
+lista o está en una lista de excepciones justificadas— sería el arreglo de fondo.
+
+---
+
 ## Lo que NO es deuda, aunque lo parezca
 
 - **`animal-history` sin pruebas ni rutas.** Es un esqueleto deliberado (ADR-0009), con las
   carpetas vacías y un `.gitkeep` reservando la forma.
-- **`packages/db` sin TypeScript.** No es un paquete muerto: contiene el esquema canónico y 34
+- **`packages/db` sin TypeScript.** No es un paquete muerto: contiene el esquema canónico y 35
   migraciones SQL, que es exactamente lo que debe contener.
 - **Que el módulo `commerce` incluya el CRM.** Está argumentado: comparte la tabla maestra
   `business_partners`, y separarlo haría que dos servicios escriban sobre ella.

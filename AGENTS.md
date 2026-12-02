@@ -14,7 +14,7 @@ web y desde un teléfono **sin señal**, sincronizando cuando la haya.
 
 ```
 40 módulos de API · 490 rutas · 80 páginas web · 17 pantallas móviles
-143 tablas con RLS forzada · 13 tablas sincronizables offline · 34 migraciones
+143 tablas, 142 con RLS forzada · 13 sincronizables offline · 35 migraciones
 ```
 
 **No es un proyecto temprano.** Está construido. Lo que falta es validarlo con uso real: ver
@@ -52,7 +52,7 @@ packages/
   domain/         Reglas de negocio puras, sin dependencias
   sync-core/      Relojes híbridos (HLC), merge por campo, convergencia
   design-tokens/  Fuente única de color, espaciado y tipografía
-  db/             Esquema canónico SQL + 34 migraciones. Sin TypeScript, a propósito
+  db/             Esquema canónico SQL + 35 migraciones. Sin TypeScript, a propósito
 scripts/      Gates de arquitectura y verificaciones (RLS, permisos, backup)
 deploy/       Caddy, respaldo, init de PostgreSQL
 docs/         Ver docs/README.md
@@ -108,7 +108,13 @@ Cuando un gate bloquea, **el arreglo es cortar por una costura real, no subir el
 
 ## Multi-tenancy: lo que no se negocia
 
-El aislamiento entre fincas es RLS de PostgreSQL, **forzada**, sobre 143 tablas.
+El aislamiento entre fincas es RLS de PostgreSQL, **forzada**, sobre 142 tablas.
+
+> **De dónde sale el 142:** `RLS_TABLES.length`, que es lo que la API escribe en su propio log al
+> arrancar. El esquema canónico declara 143 tablas; la diferencia no es un descuido, son los
+> catálogos globales. Este archivo dijo 143 durante dos semanas por un error de conteo —un nombre
+> de tabla citado DENTRO de un comentario— y nadie lo notó, que es el argumento para contar con
+> una medición y no con la vista.
 
 - **La fuente única es `apps/api/src/db/rls.ts`** (`RLS_TABLES`). No se duplica esa lista en
   ningún lado: la consumen el arranque de la app y `verify:rls`, y si divergieran la verificación
