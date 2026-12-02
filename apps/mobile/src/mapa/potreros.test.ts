@@ -14,9 +14,11 @@ const potrero = (extra: Partial<Potrero> = {}): Potrero => ({
 });
 
 describe('anilloDe', () => {
+  const ANILLO = [[-67.42, 8.6], [-67.41, 8.6], [-67.41, 8.61]];
+
   it('devuelve el anillo exterior de un potrero dibujado', () => {
-    const p = potrero({ boundary: { type: 'Polygon', coordinates: [[[0, 0], [10, 0], [10, 10]]] } });
-    expect(anilloDe(p)).toEqual([[0, 0], [10, 0], [10, 10]]);
+    const p = potrero({ boundary: { type: 'Polygon', coordinates: [ANILLO] } });
+    expect(anilloDe(p)).toEqual(ANILLO);
   });
 
   it('un potrero sin dibujar no tiene anillo', () => {
@@ -25,8 +27,30 @@ describe('anilloDe', () => {
 
   /** Menos de tres vértices no es un polígono: dibujarlo sería una raya que no significa nada. */
   it('descarta una geometría degenerada en vez de dibujarla', () => {
-    expect(anilloDe(potrero({ boundary: { type: 'Polygon', coordinates: [[[0, 0], [10, 0]]] } }))).toBeNull();
+    expect(anilloDe(potrero({ boundary: { type: 'Polygon', coordinates: [[[-67.42, 8.6], [-67.41, 8.6]]] } }))).toBeNull();
     expect(anilloDe(potrero({ boundary: { type: 'Polygon', coordinates: [] } }))).toBeNull();
+  });
+
+  /**
+   * Un anillo del modelo viejo —unidades de un lienzo de 1000×700— se dibujaría sin protestar y
+   * daría una finca con forma equivocada en un lugar que no existe. Un dibujo convincente y falso
+   * es peor que «este potrero no tiene contorno».
+   */
+  it('descarta un anillo que no es geográfico en vez de dibujar cualquier cosa', () => {
+    const lienzoViejo = [[25, 25], [390, 20], [405, 255], [35, 275]];
+    expect(anilloDe(potrero({ boundary: { type: 'Polygon', coordinates: [lienzoViejo] } }))).toBeNull();
+  });
+
+  it('descarta un anillo con un solo vértice fuera de rango', () => {
+    const casi = [[-67.42, 8.6], [-67.41, 8.6], [-181, 8.61]];
+    expect(anilloDe(potrero({ boundary: { type: 'Polygon', coordinates: [casi] } }))).toBeNull();
+    const latImposible = [[-67.42, 8.6], [-67.41, 8.6], [-67.41, 91]];
+    expect(anilloDe(potrero({ boundary: { type: 'Polygon', coordinates: [latImposible] } }))).toBeNull();
+  });
+
+  it('un vértice roto descarta el anillo: media finca dibujada no es la finca', () => {
+    const roto = [[-67.42, 8.6], [-67.41, null as unknown as number], [-67.41, 8.61]];
+    expect(anilloDe(potrero({ boundary: { type: 'Polygon', coordinates: [roto] } }))).toBeNull();
   });
 });
 

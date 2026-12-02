@@ -1,20 +1,28 @@
 import { describe, it, expect } from 'vitest';
-import { LIENZO, aPuntos, centroide, limites, viewBoxQueEncuadra } from './encuadre';
+import { metrosPorGradoLat, metrosPorGradoLon } from '@cowinance/domain';
+import { aPuntos, centroide, limites, vistaDePotreros } from './encuadre';
 
-const cuadrado = (x: number, y: number, lado: number) => [
-  [x, y],
-  [x + lado, y],
-  [x + lado, y + lado],
-  [x, y + lado],
-];
+/** Un cuadrado de `ladoM` metros con la esquina suroeste en (lon, lat), como lo daría el servidor. */
+const LON = -67.42;
+const LAT = 8.6;
+function cuadrado(ladoM: number, lon = LON, lat = LAT): number[][] {
+  const dLat = ladoM / metrosPorGradoLat(lat);
+  const dLon = ladoM / metrosPorGradoLon(lat);
+  return [
+    [lon, lat],
+    [lon + dLon, lat],
+    [lon + dLon, lat + dLat],
+    [lon, lat + dLat],
+  ];
+}
 
 describe('limites', () => {
   it('abarca todos los anillos, no solo el primero', () => {
-    expect(limites([cuadrado(100, 100, 50), cuadrado(400, 300, 50)])).toEqual({
-      minX: 100,
-      minY: 100,
-      maxX: 450,
-      maxY: 350,
+    expect(limites([[[-67.4, 8.6], [-67.3, 8.6]], [[-67.5, 8.9], [-67.45, 8.7]]])).toEqual({
+      minX: -67.5,
+      minY: 8.6,
+      maxX: -67.3,
+      maxY: 8.9,
     });
   });
 
@@ -24,73 +32,96 @@ describe('limites', () => {
   });
 
   it('ignora los vértices rotos sin descartar el anillo entero', () => {
-    const anillo = [[10, 10], [NaN, 20], [30, 30], [40, null as unknown as number]];
-    expect(limites([anillo])).toEqual({ minX: 10, minY: 10, maxX: 30, maxY: 30 });
+    const anillo = [[-67.4, 8.6], [NaN, 8.7], [-67.3, 8.8], [-67.2, null as unknown as number]];
+    expect(limites([anillo])).toEqual({ minX: -67.4, minY: 8.6, maxX: -67.3, maxY: 8.8 });
   });
 });
 
-describe('viewBoxQueEncuadra', () => {
-  /** Una finca sin mapear tiene que mostrar lo mismo que la web: el lienzo entero. */
-  it('sin potreros dibujados cae al lienzo completo', () => {
-    expect(viewBoxQueEncuadra([])).toBe(`0 0 ${LIENZO.ancho} ${LIENZO.alto}`);
-  });
-
-  /** Si el recorte no respeta la proporción del lienzo, un potrero cuadrado se ve rectangular. */
-  it('respeta la proporción del lienzo', () => {
-    const [, , ancho, alto] = viewBoxQueEncuadra([cuadrado(100, 100, 200)]).split(' ').map(Number);
-    // El viewBox se redondea a dos decimales a propósito (cadenas cortas): la proporción queda
-    // exacta hasta donde ese redondeo permite, que es muy por debajo de lo que el ojo distingue.
-    expect(ancho / alto).toBeCloseTo(LIENZO.ancho / LIENZO.alto, 4);
-  });
-
-  it('centra el contenido', () => {
-    const [x, y, ancho, alto] = viewBoxQueEncuadra([cuadrado(100, 100, 200)]).split(' ').map(Number);
-    expect(x + ancho / 2).toBeCloseTo(200, 1); // centro del cuadrado en x
-    expect(y + alto / 2).toBeCloseTo(200, 1);
-  });
-
-  it('deja aire alrededor: el contenido no toca el borde', () => {
-    const [x, y, ancho, alto] = viewBoxQueEncuadra([cuadrado(100, 100, 200)]).split(' ').map(Number);
-    expect(x).toBeLessThan(100);
-    expect(y).toBeLessThan(100);
-    expect(x + ancho).toBeGreaterThan(300);
-    expect(y + alto).toBeGreaterThan(300);
-  });
-
-  /** Un potrero diminuto ampliado al máximo se ve como ruido, no como un potrero. */
-  it('no amplía un potrero diminuto más allá del lado mínimo', () => {
-    const [, , ancho] = viewBoxQueEncuadra([cuadrado(500, 350, 2)]).split(' ').map(Number);
-    expect(ancho).toBeGreaterThanOrEqual(80);
-  });
-
-  it('un anillo degenerado (todos los vértices iguales) no divide por cero', () => {
-    const vb = viewBoxQueEncuadra([[[500, 350], [500, 350], [500, 350]]]);
-    const [x, y, ancho, alto] = vb.split(' ').map(Number);
-    expect([x, y, ancho, alto].every(Number.isFinite)).toBe(true);
-    expect(ancho).toBeGreaterThan(0);
-    expect(alto).toBeGreaterThan(0);
-  });
-
-  it('varios potreros dispersos entran todos en el recorte', () => {
-    const [x, y, ancho, alto] = viewBoxQueEncuadra([cuadrado(50, 50, 40), cuadrado(900, 600, 40)])
+/**
+ * Lo que este módulo tiene que garantizar en un teléfono. El defecto que motivó el cambio no era
+ * sutil: con el encuadre viejo —pensado para un lienzo de 1000×700 unidades y con un lado mínimo
+ * de 80— una finca de 0,03 grados de lado quedaba dentro de un recorte de 80 GRADOS. El mapa
+ * aparecía vacío, sin un solo error en la consola.
+ */
+describe('un potrero cuadrado se ve cuadrado', () => {
+  it.each([
+    ['en los llanos', 8.6],
+    ['en la Pampa', -34.5],
+    ['en la Patagonia', -52],
+  ])('%s', (_caso, lat) => {
+    const anillo = cuadrado(500, LON, lat);
+    const vista = vistaDePotreros([anillo]);
+    const [[x0, y0], [x1, y1], [, y2]] = aPuntos(anillo, vista)
       .split(' ')
-      .map(Number);
-    expect(x).toBeLessThanOrEqual(50);
-    expect(y).toBeLessThanOrEqual(50);
-    expect(x + ancho).toBeGreaterThanOrEqual(940);
-    expect(y + alto).toBeGreaterThanOrEqual(640);
+      .map((par) => par.split(',').map(Number));
+
+    const horizontal = Math.abs(x1 - x0); // 500 m hacia el este
+    const vertical = Math.abs(y2 - y1); // 500 m hacia el norte
+    expect(y0).toBeCloseTo(y1, 1); // el lado de abajo es horizontal
+    // Tolerancia RELATIVA: el cuadrado se construye con los metros por grado de su esquina sur y
+    // la vista encuadra con los del centro, que no son los mismos valores. Exigir igualdad exacta
+    // sería exigir que la Tierra fuera un cilindro.
+    expect(Math.abs(vertical - horizontal) / horizontal).toBeLessThan(0.001);
+  });
+
+  it('la finca entera entra en el lienzo y el lienzo sigue su forma', () => {
+    const ancha = vistaDePotreros([[[-67.5, 8.6], [-67.4, 8.6], [-67.4, 8.59], [-67.5, 8.59]]]);
+    const alta = vistaDePotreros([[[-67.5, 8.7], [-67.49, 8.7], [-67.49, 8.6], [-67.5, 8.6]]]);
+    expect(ancha.ancho / ancha.alto).toBeGreaterThan(1);
+    expect(alta.ancho / alta.alto).toBeLessThan(1);
   });
 });
 
-describe('centroide y aPuntos', () => {
-  it('el centroide cae en el medio de la caja, para poner la etiqueta encima', () => {
-    expect(centroide(cuadrado(100, 200, 60))).toEqual({ x: 130, y: 230 });
-    expect(centroide([])).toBeNull();
+describe('el norte queda arriba', () => {
+  /**
+   * Volcar los grados directamente en el `points` del polígono —que es lo que quedó al cambiar el
+   * modelo de coordenadas— dibuja la finca REFLEJADA: la latitud crece hacia el norte y la `y` de
+   * un SVG crece hacia abajo.
+   */
+  it('el vértice más al norte se dibuja más arriba', () => {
+    const anillo = cuadrado(400);
+    const vista = vistaDePotreros([anillo]);
+    const ys = aPuntos(anillo, vista)
+      .split(' ')
+      .map((par) => Number(par.split(',')[1]));
+    const [sur1, sur2, norte1, norte2] = ys; // el anillo empieza al sur y sube
+    expect(Math.max(norte1, norte2)).toBeLessThan(Math.min(sur1, sur2));
+  });
+});
+
+describe('aPuntos', () => {
+  it('descarta vértices rotos sin perder el resto del anillo', () => {
+    const vista = vistaDePotreros([cuadrado(500)]);
+    const conRoto = aPuntos([[LON, LAT], [NaN, 8.7], [LON + 0.001, LAT]], vista);
+    expect(conRoto.split(' ')).toHaveLength(2);
+    expect(aPuntos([], vista)).toBe('');
   });
 
-  it('aPuntos arma el atributo del polígono y descarta vértices rotos', () => {
-    expect(aPuntos([[1, 2], [3, 4]])).toBe('1,2 3,4');
-    expect(aPuntos([[1, 2], [NaN, 4], [5, 6]])).toBe('1,2 5,6');
-    expect(aPuntos([])).toBe('');
+  it('todas las coordenadas salen finitas y dentro del lienzo', () => {
+    const anillo = cuadrado(800);
+    const vista = vistaDePotreros([anillo]);
+    for (const par of aPuntos(anillo, vista).split(' ')) {
+      const [x, y] = par.split(',').map(Number);
+      expect(Number.isFinite(x) && Number.isFinite(y)).toBe(true);
+      expect(x).toBeGreaterThanOrEqual(0);
+      expect(x).toBeLessThanOrEqual(vista.ancho);
+      expect(y).toBeGreaterThanOrEqual(0);
+      expect(y).toBeLessThanOrEqual(vista.alto);
+    }
+  });
+});
+
+describe('centroide', () => {
+  it('cae en el centro del lienzo cuando hay un solo potrero', () => {
+    const anillo = cuadrado(600);
+    const vista = vistaDePotreros([anillo]);
+    const centro = centroide(anillo, vista)!;
+    expect(centro.x).toBeCloseTo(vista.ancho / 2, 0);
+    expect(centro.y).toBeCloseTo(vista.alto / 2, 0);
+  });
+
+  it('un anillo sin vértices utilizables no devuelve una etiqueta en el infinito', () => {
+    const vista = vistaDePotreros([cuadrado(500)]);
+    expect(centroide([], vista)).toBeNull();
   });
 });

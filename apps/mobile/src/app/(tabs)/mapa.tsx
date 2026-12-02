@@ -1,9 +1,14 @@
 /**
  * Potreros y mapa.
  *
- * Es un ESQUEMA, no un mapa con tiles: los potreros se dibujan en el mismo lienzo de 1000×700
- * unidades que usa el editor de la web, así que funciona sin señal y sin descargar nada. Esa fue
- * la decisión del editor y acá se respeta — dos mapas con geometrías distintas serían dos mapas.
+ * Es un ESQUEMA, no un mapa con tiles: los contornos se dibujan solos, sobre fondo liso, así que
+ * funciona sin señal y sin descargar nada — que es el único modo que importa en el campo.
+ *
+ * Las coordenadas sí son reales (ADR-0018) y el encuadre sale de `calcularVista`, el MISMO del
+ * editor de la web. Por eso el alto del lienzo se calcula: la relación de aspecto la fija la forma
+ * de la finca, no un 1000×700 escrito a mano. Con una proporción fija, un grado de longitud y uno
+ * de latitud se dibujaban igual de largos aunque en los llanos el de longitud mida un 1% menos, y
+ * los potreros salían estirados en horizontal.
  *
  * Lo que agrega el móvil es la pregunta del campo: «¿a qué potrero muevo este lote?». De ahí el
  * color por carga animal y el detalle al tocar, en vez de herramientas de dibujo.
@@ -16,7 +21,7 @@ import { Ionicons } from '@expo/vector-icons';
 import Svg, { Polygon, Text as SvgText } from 'react-native-svg';
 import { useSync } from '@/sync/SyncContext';
 import { Card } from '@/components/ui';
-import { aPuntos, centroide, viewBoxQueEncuadra } from '@/mapa/encuadre';
+import { aPuntos, centroide, vistaDePotreros } from '@/mapa/encuadre';
 import { anilloDe, clasificarPorCarga, guardarPotreros, leerPotreros, type Carga, type Potrero } from '@/mapa/potreros';
 import { useStyles, useTheme, type Theme } from '@/useTheme';
 
@@ -89,6 +94,9 @@ export default function Mapa() {
   }
 
   const dibujados = (potreros ?? []).filter((p) => anilloDe(p));
+  // El encuadre sale SOLO de la geometría guardada, así que tocar un potrero no lo mueve: con los
+  // mismos vértices devuelve el mismo recorte. Es un recorrido de unas pocas docenas de puntos.
+  const vista = vistaDePotreros(dibujados.map((p) => anilloDe(p)!));
   // La escala se calcula sobre TODOS los potreros, no solo los dibujados: la comparación es del campo.
   const carga = clasificarPorCarga(potreros ?? []);
   // Se resuelve contra la lista ACTUAL: si el potrero elegido desapareció en un refresco, el
@@ -113,13 +121,14 @@ export default function Mapa() {
           </Card>
         ) : (
           <Card>
-            <Svg viewBox={viewBoxQueEncuadra(dibujados.map((p) => anilloDe(p)!))} style={styles.lienzo}>
+            {/* El `viewBox` se mantiene siempre: sin él, react-native-svg no escala bien en Android. */}
+            <Svg viewBox={vista.viewBox} style={[styles.lienzo, { aspectRatio: vista.ancho / vista.alto }]}>
               {dibujados.map((p) => {
                 const seleccionado = p.id === elegido;
                 return (
                   <Polygon
                     key={p.id}
-                    points={aPuntos(anilloDe(p)!)}
+                    points={aPuntos(anilloDe(p)!, vista)}
                     fill={COLOR[carga[p.id] ?? 'sin-datos']}
                     fillOpacity={seleccionado ? 0.85 : 0.45}
                     stroke={COLOR[carga[p.id] ?? 'sin-datos']}
@@ -130,7 +139,7 @@ export default function Mapa() {
               })}
               {/* Los nombres van en una segunda pasada para que ningún potrero tape una etiqueta. */}
               {dibujados.map((p) => {
-                const centro = centroide(anilloDe(p)!);
+                const centro = centroide(anilloDe(p)!, vista);
                 if (!centro) return null;
                 return (
                   <SvgText key={`t-${p.id}`} x={centro.x} y={centro.y} fontSize={22} fontWeight="700" fill="#0e2a20" textAnchor="middle">
@@ -191,8 +200,8 @@ const makeStyles = (T: Theme) =>
     vacioTitulo: { fontSize: T.type.heading, fontWeight: '600', color: T.ink, textAlign: 'center' },
     vacioCuerpo: { fontSize: T.type.body, color: T.ink2, marginTop: T.space['1.5'], lineHeight: 19 },
     tenue: { fontSize: T.type.caption, color: T.ink3, marginTop: T.space['1'] },
-    // El lienzo es 1000×700: la proporción se fija acá y el viewBox hace el encuadre.
-    lienzo: { width: '100%', aspectRatio: 1000 / 700 },
+    // La proporción NO se fija acá: viene de la vista, que la saca de la forma del terreno.
+    lienzo: { width: '100%' },
     leyenda: { flexDirection: 'row', flexWrap: 'wrap', gap: T.space['3'], marginTop: T.space['2.5'] },
     leyendaItem: { flexDirection: 'row', alignItems: 'center', gap: T.space['1'] },
     punto: { width: 10, height: 10, borderRadius: 5 },

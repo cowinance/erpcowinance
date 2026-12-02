@@ -1,26 +1,22 @@
 /**
- * Encuadre del mapa de potreros.
+ * Encuadre del mapa de potreros en el teléfono.
  *
- * Los potreros se dibujan en el MISMO espacio que el editor de la web: un lienzo de 1000×700
- * unidades que representa ~3 km × 2,1 km (`METERS_PER_UNIT = 3` en el dominio). No hay proyección
- * geográfica ni tiles — es un esquema, y por eso funciona sin señal, que es el único modo que
- * importa en el campo.
+ * Los potreros llegan en coordenadas WGS84 reales (ADR-0018) y hay que dibujarlos en un SVG. El
+ * cálculo del recorte NO está acá: está en `calcularVista` del dominio, compartido con el editor
+ * de la web. Lo que queda en este módulo es lo propio de `react-native-svg`: pasar un anillo al
+ * atributo `points` de un `<Polygon>` y ubicar la etiqueta del potrero.
  *
- * Lo único que agrega el móvil es el ENCUADRE: en una pantalla de teléfono, una finca que ocupa
- * una esquina del lienzo se vería como una mancha. Acá se calcula el recorte que la centra, sin
- * deformarla: se respeta la proporción del lienzo, así que un potrero cuadrado sigue cuadrado.
+ * **Por qué se fue el lienzo abstracto.** Antes esto encuadraba sobre un lienzo de 1000×700
+ * unidades, con un lado mínimo de 80 unidades. Con coordenadas reales, una finca entera mide
+ * ~0,03 grados de lado: ese piso de 80 la habría encerrado en un recorte de 80 GRADOS —unos
+ * 9.000 km— y el mapa habría quedado en blanco, sin ningún error que lo delatara. Era un piso
+ * expresado en unidades de un espacio que ya no existe.
  *
  * Módulo puro, sin React ni Expo.
  */
+import { calcularVista, type Vista } from '@cowinance/domain';
 
-/** El lienzo del editor. Cambiarlo acá sin cambiarlo en la web desalinea los dos mapas. */
-export const LIENZO = { ancho: 1000, alto: 700 } as const;
-
-/** Aire alrededor del contenido, como fracción del lado mayor. */
-export const MARGEN = 0.08;
-
-/** Lado mínimo del recorte: evita que un potrero diminuto se amplíe hasta verse como ruido. */
-export const LADO_MINIMO = 80;
+export type { Vista };
 
 export interface Limites {
   minX: number;
@@ -38,7 +34,7 @@ function coordenada(valor: unknown): number {
   return Number(valor);
 }
 
-/** Caja que contiene a todos los anillos. `null` si no hay ni un vértice utilizable. */
+/** Caja que contiene a todos los anillos, en grados. `null` si no hay ni un vértice utilizable. */
 export function limites(anillos: readonly (readonly number[][])[]): Limites | null {
   let minX = Infinity;
   let minY = Infinity;
@@ -59,42 +55,41 @@ export function limites(anillos: readonly (readonly number[][])[]): Limites | nu
 }
 
 /**
- * `viewBox` que encuadra los potreros dibujados. Sin ninguno —finca sin mapear— devuelve el
- * lienzo entero, que es lo mismo que muestra la web.
+ * La vista que encuadra los potreros dibujados.
+ *
+ * El alto sale de la FORMA DEL TERRENO, no de una proporción fija, así que la pantalla tiene que
+ * tomar su relación de aspecto de `vista.ancho / vista.alto`. Fijarla en 1000/700 como antes
+ * volvería a deformar lo que la vista corrigió.
  */
-export function viewBoxQueEncuadra(anillos: readonly (readonly number[][])[]): string {
-  const caja = limites(anillos);
-  if (!caja) return `0 0 ${LIENZO.ancho} ${LIENZO.alto}`;
-
-  const anchoContenido = caja.maxX - caja.minX;
-  const altoContenido = caja.maxY - caja.minY;
-  const aire = Math.max(anchoContenido, altoContenido, LADO_MINIMO) * MARGEN;
-
-  // Se agranda el lado que haga falta para respetar la proporción del lienzo: así el recorte no
-  // estira la figura. El otro queda con más aire, que es inofensivo.
-  const proporcion = LIENZO.ancho / LIENZO.alto;
-  let ancho = Math.max(anchoContenido + aire * 2, LADO_MINIMO);
-  let alto = Math.max(altoContenido + aire * 2, LADO_MINIMO / proporcion);
-  if (ancho / alto < proporcion) ancho = alto * proporcion;
-  else alto = ancho / proporcion;
-
-  const x = (caja.minX + caja.maxX) / 2 - ancho / 2;
-  const y = (caja.minY + caja.maxY) / 2 - alto / 2;
-  const r = (n: number) => Math.round(n * 100) / 100;
-  return `${r(x)} ${r(y)} ${r(ancho)} ${r(alto)}`;
+export function vistaDePotreros(anillos: readonly (readonly number[][])[]): Vista {
+  return calcularVista(anillos);
 }
 
-/** Centro de un anillo, para poner la etiqueta del potrero encima. */
-export function centroide(anillo: readonly number[][]): { x: number; y: number } | null {
+/** Centro de un anillo EN COORDENADAS DEL SVG, para poner la etiqueta del potrero encima. */
+export function centroide(anillo: readonly number[][], vista: Vista): { x: number; y: number } | null {
   const caja = limites([anillo]);
   if (!caja) return null;
-  return { x: (caja.minX + caja.maxX) / 2, y: (caja.minY + caja.maxY) / 2 };
+  const [x, y] = vista.aSvg([(caja.minX + caja.maxX) / 2, (caja.minY + caja.maxY) / 2]);
+  return { x, y };
 }
 
-/** El anillo como atributo `points` de un `<Polygon>`. */
-export function aPuntos(anillo: readonly number[][]): string {
+/**
+ * El anillo como atributo `points` de un `<Polygon>`, ya proyectado.
+ *
+ * Volcar los grados directamente —que es lo que pasaba al cambiar el modelo— dibuja la finca
+ * reflejada de norte a sur, porque la latitud crece hacia arriba y la `y` del SVG hacia abajo.
+ */
+export function aPuntos(anillo: readonly number[][], vista: Vista): string {
   return anillo
     .filter((p) => Number.isFinite(coordenada(p?.[0])) && Number.isFinite(coordenada(p?.[1])))
-    .map((p) => `${Number(p[0])},${Number(p[1])}`)
+    .map((p) => {
+      const [x, y] = vista.aSvg([Number(p[0]), Number(p[1])]);
+      return `${redondear(x)},${redondear(y)}`;
+    })
     .join(' ');
+}
+
+/** Dos decimales alcanzan en un lienzo de 1000 unidades y acortan el atributo a la mitad. */
+function redondear(n: number): number {
+  return Math.round(n * 100) / 100;
 }

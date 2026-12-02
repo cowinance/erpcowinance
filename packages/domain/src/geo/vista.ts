@@ -1,4 +1,4 @@
-import { metrosPorGradoLat, metrosPorGradoLon } from '@cowinance/domain';
+import { metrosPorGradoLat, metrosPorGradoLon } from './polygon';
 
 /**
  * Encuadre del mapa: pasa de coordenadas WGS84 a coordenadas de un SVG, y vuelve.
@@ -13,8 +13,14 @@ import { metrosPorGradoLat, metrosPorGradoLon } from '@cowinance/domain';
  * que verse cuadrado, y uno alargado tiene que mostrar hacia dónde se alarga: de eso depende
  * reconocerlo contra el terreno.
  *
- * Vive en `.ts` y no dentro del componente para que el runner de tests lo alcance: la web se
- * verifica con vitest solo en los archivos que no son `.tsx`.
+ * **Vive en el dominio y no en la web porque el teléfono dibuja los mismos potreros.** La primera
+ * versión estaba dentro de `apps/web`, y la pantalla del móvil tenía su propio encuadre sobre el
+ * lienzo abstracto. Dos encuadres distintos para la misma geometría son dos mapas: el día que uno
+ * corrija el aspecto y el otro no, el mismo potrero se ve con dos formas y nadie sabe cuál creer.
+ *
+ * Es presentación, sí, pero lo que la hace correcta es geodesia —cuántos metros mide un grado acá—
+ * y eso ya vive acá al lado, en `polygon.ts`. Separarlos obligaría a exportar las series y a
+ * confiar en que las dos copias las usen igual.
  */
 
 export interface Vista {

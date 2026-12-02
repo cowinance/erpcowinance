@@ -27,8 +27,9 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | [DT-12](#dt-12) | 14 especificaciones en `.docx` dentro del repositorio | Baja | Medio |
 | [DT-13](#dt-13) | `vitest` crítico: arreglarlo es un salto mayor | Baja | Medio |
 | [DT-14](#dt-14) | El DDL declara 9 columnas `geography` que nunca llegan a la base | Media | Medio |
-| [DT-15](#dt-15) | `roles` no se puede aislar sin tocar el login | Baja | Medio |
-| [DT-16](#dt-16) | Borrar una organización publicaría su catálogo privado | Baja | Chico |
+| [DT-15](#dt-15) | ~~7 tablas con `tenant_id` fuera de `RLS_TABLES`, sin razón escrita~~ | **Resuelta** | — |
+| [DT-16](#dt-16) | `roles` no se puede aislar sin tocar el login | Baja | Medio |
+| [DT-17](#dt-17) | Borrar una organización publicaría su catálogo privado | Baja | Chico |
 
 ---
 
@@ -275,12 +276,36 @@ PostGIS de verdad.
 
 <a id="dt-15"></a>
 
-## DT-15 · `roles` no se puede aislar sin tocar el login
+## DT-15 · 7 tablas con `tenant_id` fuera de `RLS_TABLES` — **RESUELTA**
 
-**Medición: 2 de diciembre de 2026.** Siete tablas declaraban `tenant_id` en el esquema canónico y
-no estaban en `RLS_TABLES`. Seis quedaron resueltas: cinco son catálogos con base común y ahora
-llevan su propia política (`SHARED_CATALOG_TABLES` en `apps/api/src/db/rls.ts`), y
-`user_role_assignments` ya tenía su decisión escrita en la migración 0008. Queda una.
+**Resuelta el 2 de diciembre de 2026.** Se leyó cómo se consulta cada una de las siete y quedaron
+clasificadas en `apps/api/src/db/rls.ts`, con el motivo al lado de la tabla:
+
+- **Cinco son catálogos con base común** (`breeds`, `diagnoses`, `exchange_rates`, `market_prices`,
+  `courses`): `tenant_id` nullable, donde NULL es la base de todas las fincas. No podían llevar la
+  política estándar **ni quedarse sin ninguna**, y las dos cosas se midieron contra PostgreSQL real
+  en vez de deducirse: sin política, el tenant A ve el catálogo propio del B y además puede borrar
+  la base común de toda la plataforma; con la política estándar, la base común desaparece y
+  `bootstrapCatalogs` falla con «new row violates row-level security policy», o sea que la API no
+  arranca. Van en `SHARED_CATALOG_TABLES`, con dos políticas propias.
+- **`user_role_assignments`** ya tenía su decisión escrita en la migración 0008 (plano de identidad).
+- **`roles`** no puede llevar política de ninguna clase. Es el único residuo y queda como
+  [DT-16](#dt-16).
+
+La sospecha que motivaba la tarea era correcta en lo esencial: de las cinco sin explicación, una
+—`breeds`— tenía además un **bug activo** por filtrar de más (`requireRef` de `semen.service`
+rechazaba con 404 las 21 razas sembradas, que son todas las que ve una finca nueva).
+
+Y se construyó la verificación que esta entrada pedía: `audit:arch` falla ahora si una tabla con
+`tenant_id` no está en ninguna de las tres listas, si está en dos, o si una exención no tiene
+motivo escrito. Corre sobre el DDL y las migraciones, descartando los comentarios antes de contar
+—que es el error que produjo el «143»—. Los tres modos de fallo se comprobaron provocándolos.
+
+---
+
+<a id="dt-16"></a>
+
+## DT-16 · `roles` no se puede aislar sin tocar el login
 
 `roles` tiene `tenant_id` **nullable** —los 6 roles de sistema son globales y la columna existe para
 permitir roles a medida por finca— y **no lleva ninguna política**. No puede llevarla:
@@ -303,9 +328,9 @@ El motivo está escrito en `RLS_EXEMPT_TABLES`, al lado de la tabla, no solo ac�
 
 ---
 
-<a id="dt-16"></a>
+<a id="dt-17"></a>
 
-## DT-16 · Borrar una organización publicaría su catálogo privado
+## DT-17 · Borrar una organización publicaría su catálogo privado
 
 Los seis catálogos con `tenant_id` nullable —`roles`, `breeds`, `diagnoses`, `courses`,
 `exchange_rates`, `market_prices`— tienen la FK así:
@@ -334,7 +359,7 @@ es chico es decidir si borrar una organización debe existir como operación.
 
 - **`animal-history` sin pruebas ni rutas.** Es un esqueleto deliberado (ADR-0009), con las
   carpetas vacías y un `.gitkeep` reservando la forma.
-- **`packages/db` sin TypeScript.** No es un paquete muerto: contiene el esquema canónico y 34
+- **`packages/db` sin TypeScript.** No es un paquete muerto: contiene el esquema canónico y 35
   migraciones SQL, que es exactamente lo que debe contener.
 - **Que el módulo `commerce` incluya el CRM.** Está argumentado: comparte la tabla maestra
   `business_partners`, y separarlo haría que dos servicios escriban sobre ella.

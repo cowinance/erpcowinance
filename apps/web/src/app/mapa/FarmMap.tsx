@@ -3,13 +3,17 @@
 /**
  * Editor de mapas de la finca (D3 · Mapas y GPS). Sobre un SVG en coordenadas WGS84 reales (ADR-0018),
  * permite VER los potreros (relleno por ocupación/carga), DIBUJAR uno nuevo (click para agregar
- * vértices), EDITAR su forma (arrastrar vértices, insertar/borrar) y editar propiedades / borrar. La
- * superficie se mide en vivo por shoelace (misma escala que el dominio: 1 unidad = 3 m). En producción
- * el mismo `boundary` es PostGIS geography sobre tiles reales.
+ * vértices), EDITAR su forma (arrastrar vértices, insertar/borrar) y editar propiedades / borrar.
+ *
+ * La superficie se mide con `polygonAreaHa` del dominio —la MISMA función que el servidor usa al
+ * guardar—, así que el número que se ve mientras se dibuja es el que va a quedar. Acá había una
+ * copia de la fórmula, marcada como «espejo»; dos copias de una regla que cambia es exactamente
+ * cómo se separan.
+ *
+ * El encuadre también sale del dominio (`calcularVista`), compartido con la pantalla del móvil.
  */
 import { useMemo, useRef, useState } from 'react';
-import { polygonAreaHa } from '@cowinance/domain';
-import { calcularVista, type Vista } from './proyeccion';
+import { polygonAreaHa, calcularVista, type Vista } from '@cowinance/domain';
 import { useRouter } from 'next/navigation';
 import { API_URL, authHeaders, apiErrorTitle } from '@/lib/api';
 import { MoveRight, MapPin, Pencil, Plus, Trash2, Check, X, Undo2 } from 'lucide-react';

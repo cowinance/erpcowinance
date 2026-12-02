@@ -15,8 +15,8 @@ web y desde un teléfono **sin señal**, sincronizando cuando la haya.
 
 ```
 40 módulos de API · 490 rutas · 80 páginas web · 17 pantallas móviles
-169 tablas (143 en el DDL canónico) · 153 con `tenant_id`, todas aisladas o exentas con motivo
-13 tablas sincronizables offline · 34 migraciones
+169 tablas (143 en el DDL canónico), 153 con `tenant_id` y todas clasificadas
+13 tablas sincronizables offline · 35 migraciones
 ```
 
 **No es un proyecto temprano.** Está construido. Lo que falta es validarlo con uso real: ver
@@ -54,7 +54,7 @@ packages/
   domain/         Reglas de negocio puras, sin dependencias
   sync-core/      Relojes híbridos (HLC), merge por campo, convergencia
   design-tokens/  Fuente única de color, espaciado y tipografía
-  db/             Esquema canónico SQL + 34 migraciones. Sin TypeScript, a propósito
+  db/             Esquema canónico SQL + 35 migraciones. Sin TypeScript, a propósito
 scripts/      Gates de arquitectura y verificaciones (RLS, permisos, backup)
 deploy/       Caddy, respaldo, init de PostgreSQL
 docs/         Ver docs/README.md
@@ -112,10 +112,18 @@ Cuando un gate bloquea, **el arreglo es cortar por una costura real, no subir el
 
 ## Multi-tenancy: lo que no se negocia
 
-El aislamiento entre fincas es RLS de PostgreSQL, **forzada**. Medido el 2026-12-02: de las **153
-tablas con `tenant_id`** (esquema canónico más migraciones), 142 llevan la política estándar, 5 la
-de catálogo compartido, 2 una política bespoke con excepción de worker, y 4 están exentas con el
+El aislamiento entre fincas es RLS de PostgreSQL, **forzada**. Remedido el 2026-12-02: de las **153
+tablas con `tenant_id`** (esquema canónico más las migraciones), 142 llevan la política estándar, 5
+la de catálogo compartido, 2 una política bespoke con excepción de worker, y 4 están exentas con el
 motivo escrito.
+
+> **De dónde salen los números:** el 142 es `RLS_TABLES.length`, que es lo que la API escribe en su
+> propio log al arrancar; el resto lo cuenta el gate `audit:arch` sobre el DDL y las 35 migraciones.
+> El esquema canónico declara 143 tablas, y «143 tablas» y «142 con la política estándar» son
+> ciertas las dos, de cosas distintas. Este archivo dijo «143 con RLS» durante dos semanas por un
+> error de conteo —un nombre de tabla citado DENTRO de un comentario— y nadie lo notó. El gate
+> descarta los comentarios antes de contar, precisamente por eso: la lección no fue el número, fue
+> que hay que medirlo de forma reproducible y no contarlo a la vista.
 
 - **La fuente única es `apps/api/src/db/rls.ts`.** No se duplica en ningún lado: la consumen el
   arranque de la app y `verify:rls`, y si divergieran la verificación pasaría sobre políticas

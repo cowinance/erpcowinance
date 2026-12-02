@@ -30,7 +30,7 @@ graph TB
         CADDY[Caddy<br/>TLS · proxy inverso]
         WEB[Next.js 15<br/>80 páginas + proxy /api/cw]
         API[NestJS<br/>40 módulos · 490 rutas]
-        PG[(PostgreSQL<br/>143 tablas · RLS forzada)]
+        PG[(PostgreSQL<br/>143 tablas · 142 con RLS forzada)]
     end
 
     SQLITE[(SQLite local<br/>en el teléfono)]
@@ -66,7 +66,7 @@ packages/
   domain/         Reglas de negocio PURAS. Sin dependencias, sin I/O
   sync-core/      HLC, merge por campo, convergencia. Compartido cliente/servidor
   design-tokens/  Fuente única de color, espaciado y tipografía
-  db/             DDL canónico + 34 migraciones. Sin TypeScript
+  db/             DDL canónico + 35 migraciones. Sin TypeScript
 ```
 
 **Por qué `domain` está afuera de la API.** Las reglas que deben dar el mismo resultado en el
@@ -142,7 +142,7 @@ graph LR
 - El contexto viaja por **AsyncLocalStorage**, no por parámetros: ningún servicio puede olvidarse
   de pasarlo.
 - `DbService` fija `app.tenant_id` en la conexión; las policies `tenant_isolation` filtran.
-- **La lista de tablas protegidas es `RLS_TABLES` en `apps/api/src/db/rls.ts`: 143 tablas.** Es la
+- **La lista de tablas protegidas es `RLS_TABLES` en `apps/api/src/db/rls.ts`: 142 tablas.** Es la
   fuente única, consumida por el arranque y por la verificación. Si se duplicara, la verificación
   podría pasar sobre políticas distintas de las que corren.
 - La RLS está **forzada** (`FORCE ROW LEVEL SECURITY`): aplica también al dueño de la tabla.
