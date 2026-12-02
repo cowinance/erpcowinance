@@ -21,7 +21,7 @@ export interface LoteEnPotrero {
 export interface Potrero {
   id: string;
   name: string;
-  /** GeoJSON Polygon en unidades del lienzo (ver `encuadre`). `null` = potrero sin dibujar. */
+  /** GeoJSON Polygon en coordenadas WGS84 reales, `[lon, lat]` (ADR-0018). `null` = sin dibujar. */
   boundary: { type: string; coordinates: number[][][] } | null;
   area_ha: number | null;
   pasture_type: string | null;
@@ -37,7 +37,18 @@ export interface CachePotreros {
   en: string;
 }
 
-const CLAVE = 'cowinance.potreros.v1';
+/**
+ * `v2` porque el `v1` guardaba coordenadas de un lienzo abstracto (ADR-0018).
+ *
+ * Un teléfono que ya tenía potreros cacheados los tiene en el modelo viejo, y dibujarlos en el
+ * marco geográfico nuevo no da un error: da una finca deformada en un lugar inventado del planeta,
+ * con cara de dato bueno. Cambiar la clave hace que el caché viejo simplemente no se encuentre: el
+ * mapa queda vacío hasta el primer refresco con señal, que es honesto.
+ *
+ * El `v1` queda huérfano en AsyncStorage —unos pocos KB— porque borrarlo exigiría conocer todas
+ * las claves viejas desde acá para siempre.
+ */
+const CLAVE = 'cowinance.potreros.v2';
 
 export async function leerPotreros(): Promise<CachePotreros | null> {
   try {
@@ -58,10 +69,39 @@ export async function guardarPotreros(potreros: Potrero[], en = new Date().toISO
   }
 }
 
-/** El anillo exterior de un potrero, o `null` si no está dibujado. */
+/**
+ * El anillo exterior de un potrero, o `null` si no está dibujado O NO ES GEOGRÁFICO.
+ *
+ * La guarda de rango no es paranoia de tipos: un anillo del modelo viejo —vértices como
+ * `[390, 20]`— se dibuja sin protestar y produce una finca con forma equivocada en un lugar que no
+ * existe. Preferimos «este potrero no tiene contorno», que es visible y verdadero, a un dibujo
+ * convincente y falso.
+ *
+ * No alcanza para detectarlos todos: un anillo viejo con todos sus vértices por debajo de 90 pasa
+ * la guarda. Lo que de verdad saca del medio los datos viejos del teléfono es el cambio de clave
+ * del caché; esto es la segunda línea, para un backup restaurado o una base sin migrar.
+ *
+ * Un vértice roto descarta el anillo ENTERO, al contrario de lo que hace el dibujado, que lo
+ * saltea. Son dos decisiones distintas a propósito: saltear un vértice de un contorno de cuatro
+ * convierte un rectángulo en un triángulo, y eso ya no es el potrero de nadie.
+ */
 export function anilloDe(p: Potrero): number[][] | null {
   const anillo = p.boundary?.coordinates?.[0];
-  return Array.isArray(anillo) && anillo.length >= 3 ? anillo : null;
+  if (!Array.isArray(anillo) || anillo.length < 3) return null;
+  const geografico = anillo.every((v) => Array.isArray(v) && grado(v[0], 180) && grado(v[1], 90));
+  return geografico ? anillo : null;
+}
+
+/**
+ * Un número que de verdad puede ser un grado.
+ *
+ * El chequeo de rango va sobre el valor CRUDO y no sobre `Number(v)`, porque `Number(null)` es 0 y
+ * `Number('')` también: un vértice a medias —`[-67.4, null]`— pasaría por un punto perfectamente
+ * válido en el ecuador. Es la misma trampa que el encuadre documenta en su propio conversor.
+ */
+function grado(valor: unknown, maximo: number): boolean {
+  if (typeof valor !== 'number') return false;
+  return Number.isFinite(valor) && Math.abs(valor) <= maximo;
 }
 
 /**

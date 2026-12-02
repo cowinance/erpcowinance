@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { metrosPorGradoLat, metrosPorGradoLon } from '@cowinance/domain';
-import { calcularVista } from './proyeccion';
+import { metrosPorGradoLat, metrosPorGradoLon } from './polygon';
+import { calcularVista } from './vista';
 
 const LON = -67.5;
 const LAT = 8.5;
