@@ -14,10 +14,10 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | | Deuda | Gravedad | Esfuerzo |
 |---|---|---|---|
 | [DT-1](#dt-1) | Fallos de escritura en SQLite sin diagnosticar | **Alta** | Desconocido |
-| [DT-2](#dt-2) | Un changeset rechazado tranca la cola para siempre | **Alta** | Medio |
+| [DT-2](#dt-2) | ~~Un changeset rechazado tranca la cola para siempre~~ | **Resuelta** | — |
 | [DT-3](#dt-3) | La web tiene 37.000 líneas y casi ninguna prueba | **Alta** | Grande |
 | [DT-4](#dt-4) | `nodemailer` con vulnerabilidad alta en producción | Media | Chico |
-| [DT-5](#dt-5) | Las fotos no tienen cola offline | Media | Medio |
+| ~~[DT-5](#dt-5)~~ | ~~Las fotos no tienen cola offline~~ — **resuelta** (B-04) | — | — |
 | [DT-6](#dt-6) | Sin tope a la deriva del reloj | Media | Chico |
 | [DT-7](#dt-7) | El pull no drena la cola remota | Media | Chico |
 | [DT-8](#dt-8) | `ops` decide despliegues y no tiene pruebas | Media | Chico |
@@ -30,6 +30,8 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | [DT-15](#dt-15) | ~~7 tablas con `tenant_id` fuera de `RLS_TABLES`, sin razón escrita~~ | **Resuelta** | — |
 | [DT-16](#dt-16) | `roles` no se puede aislar sin tocar el login | Baja | Medio |
 | [DT-17](#dt-17) | Borrar una organización publicaría su catálogo privado | Baja | Chico |
+| [DT-18](#dt-18) | Lo apartado sigue viéndose aplicado en el teléfono | Baja | Grande |
+| [DT-19](#dt-19) | La foto de un animal que el servidor no conoce exige un toque | Baja | Chico |
 
 ---
 
@@ -66,24 +68,40 @@ está perdiendo trabajo capturado; `cursor` o `meta` significa que el próximo s
 
 <a id="dt-2"></a>
 
-## DT-2 · Un changeset rechazado tranca la cola para siempre
+## DT-2 · Un changeset rechazado tranca la cola para siempre — **RESUELTA**
 
 Hallazgo **O-3** de la [auditoría del ciclo sin señal](../audits/auditoria-offline-2026-11-12.md).
+Cerrada con **[B-03](backlog.md)**: cuarentena por changeset.
 
-`assertPuedeEscribir` rechaza el push **completo** si una sola operación toca una tabla que el rol
-no puede escribir, y `sync.unsupported_op` hace lo mismo con una tabla sin handler. El cliente hace
-lo correcto —no borra la cola— y reintenta cada 60 segundos, para siempre, con el mismo resultado.
+**Lo que pasaba.** `assertPuedeEscribir` rechazaba el push **completo** si una sola operación
+tocaba una tabla que el rol no puede escribir, y `sync.unsupported_op` hacía lo mismo con una tabla
+sin handler. El cliente hacía lo correcto —no borrar la cola— y reintentaba cada 60 segundos, para
+siempre, con el mismo resultado.
 
 **La escena:** al operario le bajan el rol mientras está en el potrero. Ya había cargado un
-servicio reproductivo y después 40 pesadas. Al volver la señal el push da 403 y **las 40 pesadas,
-que sí tiene permiso de cargar, no suben nunca**.
+servicio reproductivo y después 40 pesadas. Al volver la señal el push daba 403 y **las 40
+pesadas, que sí tenía permiso de cargar, no subían nunca**. La única salida era `resetLocal`, que
+borra la base local con todo lo que no había subido.
 
-La política del servidor es correcta y está bien argumentada en el código. El problema es que el
-cliente **no tiene salida**: hoy la única es `resetLocal`, que borra todo lo que no subió.
+**Cómo quedó.** La política del servidor no cambió —sigue siendo changeset entero o nada—; lo que
+cambió es el alcance del rechazo:
 
-**Arreglo propuesto:** cuarentena por changeset. El servidor dice cuál rechazó y por qué con un
-código estable; el cliente lo aparta y sigue subiendo el resto; la pantalla de Sincronización lo
-muestra con su motivo y permite descartarlo con un acto explícito.
+- `clasificarChangesets` separa el push en aplicables y rechazados **antes** de abrir transacción,
+  y la respuesta trae `rejected: [{ seq, code, title, detail }]` con código estable.
+- Un rechazo que solo aparece al aplicar (un handler que no acepta ese `kind`) se atrapa por
+  changeset. Solo 400/403 **con código**: un 500 o un timeout se propagan, para que el cliente
+  reintente en vez de que alguien descarte trabajo sano.
+- El cliente lo mueve a una cuarentena que **sobrevive al reinicio** (tabla propia en SQLite) y
+  sigue subiendo el resto. No cuenta como pendiente: contarlo prometería un drenaje que no llega.
+- La pantalla de Sincronización lo muestra con su motivo, qué hacer, y dos salidas:
+  **Reintentar** (la causa se arregló) o **Descartar**, que pide dos toques.
+- El changeset apartado **no se registra** en `sync_changesets` (la transacción hace rollback
+  entera), así que el mismo `seq` se acepta al reintentarlo. Hay test de eso.
+
+**Lo que quedó afuera a propósito.** Apartar no deshace el efecto local: las operaciones ya se
+aplicaron al store cuando se capturaron y no hay historial para revertirlas, así que el teléfono
+muestra algo que el servidor no tiene. La pantalla lo dice con palabras en vez de fingir lo
+contrario. Revertir un `put` exigiría guardar el valor anterior por campo — ver [DT-18](#dt-18).
 
 ---
 
@@ -125,15 +143,30 @@ servicio de correo tiene pruebas, así que la red está puesta.
 
 <a id="dt-5"></a>
 
-## DT-5 · Las fotos no tienen cola offline
+## DT-5 · Las fotos no tienen cola offline — **RESUELTA** (B-04)
 
-Hallazgo **O-8**. `FotosDelAnimal.tsx` llama a `authFetch` directo. Sin señal, la foto falla y no
-queda nada.
+Hallazgo **O-8**. `FotosDelAnimal.tsx` llamaba a `authFetch` directo. Sin señal, la foto fallaba y
+no quedaba nada: era la **única captura que no cumplía la promesa del resto de la app**.
 
-Es la **única captura que no cumple la promesa del resto de la app**, y la foto de una lesión en el
-corral es justamente lo que no se puede volver a tomar al día siguiente.
+**Cómo se resolvió.** Cola propia, no el motor de sincronización. Esa distinción es el fondo del
+asunto y conviene que quede escrita: el motor mueve filas y hechos, cada operación con su HLC y su
+`seq`, y resuelve conflictos campo por campo. Una foto no tiene nada de eso — no se fusiona, no
+tiene conflicto, y pesa mil veces más que una pesada. Meterla en un changeset habría cambiado el
+protocolo, el tamaño de la cola y el costo de cada push. Lo que faltaba no era meterlas al motor:
+era darles la misma garantía por su propio camino.
 
-El módulo `media` es además el único de la API sin pruebas de integración.
+- `apps/mobile/src/media/cola-de-fotos.ts` — todas las decisiones, módulo **puro**: qué entra, en
+  qué orden sale, qué fallo se reintenta y cuál se aparta. 21 tests.
+- Tabla `photo_queue` en SQLite, con la imagen en base64. **No** un archivo en el sistema de
+  archivos: la foto sale del directorio de cache de la cámara, que el sistema operativo puede
+  vaciar cuando le falta espacio, y entonces la fila apuntaría a una foto que ya no existe.
+- Techo de 24 MB, consultado **antes** de abrir la cámara.
+
+**La segunda mitad de esta deuda también se cerró:** `media` ya no es el único módulo de la API sin
+pruebas de integración (`media.integration.test.ts`, 9 casos contra PostgreSQL real). El test
+unitario que existía lo decía en su propio comentario — «subir y listar sí necesitan base y queda
+para integración» — y eso quedó pendiente lo suficiente como para que la idempotencia del
+vínculo pasara inadvertida todo este tiempo.
 
 ---
 
@@ -352,6 +385,62 @@ resolver la FK, no una consulta de la app.
 **Qué lo resolvería:** `ON DELETE CASCADE` en esas seis FKs (si la finca se va, su catálogo propio
 se va con ella), que es lo que la semántica de la columna pide. Es una migración chica; lo que no
 es chico es decidir si borrar una organización debe existir como operación.
+
+---
+
+<a id="dt-18"></a>
+
+## DT-18 · Lo apartado sigue viéndose aplicado en el teléfono
+
+Descubierta al cerrar [DT-2](#dt-2). Un changeset en cuarentena **ya se aplicó al store local**: se
+aplicó en el momento de capturarlo, que es cómo la app es instantánea sin señal. Apartarlo lo saca
+de la cola de subida, no de la pantalla.
+
+**Consecuencia real.** Si a un veterinario le rechazan un diagnóstico de preñez por permisos, la
+ficha del animal en ESE teléfono sigue diciendo «preñada» aunque el servidor no lo sepa. Mientras
+el changeset esté en cuarentena, ese teléfono y el resto de la finca no coinciden.
+
+**Por qué no se arregló ahora.** Revertir una operación `put` exige guardar el valor anterior de
+cada campo — un historial que hoy no existe y que es un cambio de fondo en el store. Revertir un
+`event` es más simple (borrar la fila por id), pero arreglar la mitad fácil dejaría un
+comportamiento inconsistente entre las dos semánticas, que es peor que uno parejo y explicado.
+
+**Mitigación actual.** La pantalla de Sincronización lo dice en palabras: «en el teléfono lo seguís
+viendo cargado, pero el servidor no lo tiene». Un `resetLocal` o un cambio de finca rehidratan
+desde el servidor y la discrepancia desaparece.
+
+**Gravedad baja** porque lo apartado es, por definición, algo que el rol no debería haber podido
+capturar: la app ya oculta las capturas que el rol no permite usando las capacidades del bootstrap,
+así que llegar acá exige un cambio de rol a mitad de jornada o una app desactualizada.
+
+---
+
+<a id="dt-19"></a>
+
+## DT-19 · La foto de un animal que el servidor no conoce exige un toque
+
+**Gravedad: baja.** No se pierde nada; hay que apretar un botón.
+
+**La escena.** Alguien da de alta un animal en el corral sin señal y le saca una foto enseguida. El
+animal existe con un id generado por el teléfono, pero el servidor todavía no lo conoce. Si la cola
+de fotos intenta subir **antes** de que el alta del animal llegue, el servidor contesta 404
+`animal.not_found`, que es un rechazo definitivo: la foto se aparta y queda esperando que la
+persona toque **Reintentar**.
+
+**Por qué casi nunca pasa.** La cola se drena justo *después* de un sync exitoso, así que para
+cuando se intenta la foto, el alta del animal ya viajó en el mismo ciclo. Hace falta que el
+changeset del alta haya quedado en cuarentena, o que se encienda la señal sin que llegue a
+sincronizar, para que se cruce.
+
+**Por qué no se reintenta solo.** Sería fácil reencolar automáticamente lo rechazado con
+`animal.not_found` tras cada sync, y es tentador. Pero para un animal realmente borrado eso es un
+reintento por sync para siempre — justo lo que la cuarentena de B-03 vino a eliminar. Entre un
+bucle silencioso y un botón, el botón: la pantalla dice exactamente qué hacer
+(«sincronizá primero y reintentá»).
+
+**Cómo se arreglaría bien.** Reintentar una vez cuando el alta de **ese** animal se confirma
+aplicada, no en cada sync. Exige que la cola de fotos sepa del resultado del push changeset por
+changeset, que hoy no sabe y no debería tener que saber.
 
 ---
 

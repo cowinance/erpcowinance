@@ -1,5 +1,6 @@
 import type { SerializedDevice, SyncDevice } from '@cowinance/sync-core';
 import type { CachedNotification } from './notification-cache';
+import type { FotoEnCola } from '@/media/cola-de-fotos';
 
 /** Ítem de la agenda diaria (P4-2), espejo del AgendaItemDto del servidor. Snapshot
  *  opaco cacheado localmente (cache-on-sync); la UI (P4-3) lo renderiza y mapea `action`. */
@@ -79,7 +80,31 @@ export interface PersistedMeta {
  * usa SQLite con escrituras incrementales por mutación; la web usa
  * AsyncStorage con snapshot (solo como harness de verificación).
  */
-export interface DeviceStorage {
+/**
+ * Persistencia de la cola de fotos (B-04).
+ *
+ * Puerto aparte, y NO una mutación más del `SyncDevice`, por una razón de fondo: una foto no es
+ * parte del dispositivo de sincronización. No tiene HLC ni `seq`, no entra en un changeset y no se
+ * fusiona campo por campo. Enhebrarla por `DeviceMutation` metería archivos de cientos de KB en el
+ * camino de persistencia del protocolo, que es precisamente lo que el proyecto decidió no hacer.
+ *
+ * Es una interfaz angosta a propósito: la pantalla de fotos recibe esto y no el almacenamiento
+ * entero, así que no puede tocar la cola de changesets ni el cursor.
+ */
+export interface ColaDeFotosStorage {
+  /** Las fotos que quedaron esperando, en orden de captura. */
+  loadPhotoQueue(): Promise<FotoEnCola[]>;
+  /**
+   * Guarda o actualiza una foto de la cola. **Se espera a que termine**, al revés que las
+   * mutaciones del dispositivo: la pantalla recién puede decir «quedó guardada» cuando está en el
+   * disco, y una foto que la persona cree a salvo y no lo está es el peor desenlace de todos.
+   */
+  savePhoto(foto: FotoEnCola): Promise<void>;
+  /** La saca del disco: subió, o la persona la descartó. Nunca se llama sola. */
+  deletePhoto(id: string): Promise<void>;
+}
+
+export interface DeviceStorage extends ColaDeFotosStorage {
   /** Nombre visible en el Menú (diagnóstico). */
   readonly engine: string;
   /**

@@ -69,12 +69,33 @@ export class MediaService {
       await this.storage.put(fileKey(t, file.id), buffer, mime);
     }
 
-    // Vínculo polimórfico con el animal
-    await this.db.query(
-      `INSERT INTO attachments (tenant_id, file_id, entity_type, entity_id, role, caption, created_by)
-       VALUES ($1,$2,'animal',$3,'photo',$4,$5)`,
-      [t, file.id, animalId, body.caption ?? null, this.db.user],
+    /**
+     * Vínculo polimórfico con el animal, IDEMPOTENTE.
+     *
+     * Antes se insertaba siempre, y con la subida directa desde el navegador eso casi nunca se
+     * notaba. Con la cola de fotos del teléfono (B-04) pasa a ser sistemático: la foto se sube, el
+     * servidor la aplica, la respuesta se pierde porque la señal se cortó —que es el caso NORMAL
+     * en el campo, no el raro— y la cola, que no puede saber que llegó, reintenta. El archivo ya
+     * se deduplica por checksum, así que el reintento no duplicaba la imagen: duplicaba el
+     * VÍNCULO, y la misma foto aparecía dos veces en la ficha del animal.
+     *
+     * Dos operaciones con los mismos bytes sobre el mismo animal son la misma foto —no hay lectura
+     * en la que no lo sean—, así que reutilizar el vínculo existente es lo correcto y además deja
+     * segura la única cosa que la cola necesita: poder reintentar sin consecuencias.
+     */
+    const yaVinculada = await this.db.one<any>(
+      `SELECT id FROM attachments
+       WHERE tenant_id = $1 AND entity_type = 'animal' AND entity_id = $2 AND file_id = $3
+         AND role = 'photo' AND deleted_at IS NULL
+       LIMIT 1`,
+      [t, animalId, file.id],
     );
+    if (!yaVinculada)
+      await this.db.query(
+        `INSERT INTO attachments (tenant_id, file_id, entity_type, entity_id, role, caption, created_by)
+         VALUES ($1,$2,'animal',$3,'photo',$4,$5)`,
+        [t, file.id, animalId, body.caption ?? null, this.db.user],
+      );
     // Primera foto → foto principal
     if (!animal.photo_file_id)
       await this.db.query(`UPDATE animals SET photo_file_id = $2, updated_at = now() WHERE id = $1`, [animalId, file.id]);

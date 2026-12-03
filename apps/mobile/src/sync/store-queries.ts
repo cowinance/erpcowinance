@@ -8,7 +8,7 @@
  *
  * Módulo sin React ni React Native: el runner de vitest del monorepo lo toma tal cual.
  */
-import type { Changeset, MemStore } from '@cowinance/sync-core';
+import type { Changeset, MemStore, QuarantinedChangeset } from '@cowinance/sync-core';
 import { latestWithdrawal } from '@cowinance/domain';
 import type {
   AnimalEventRow,
@@ -16,6 +16,7 @@ import type {
   LocalPregnancy,
   LotRow,
   PendingItem,
+  QuarantineItem,
   TaskRow,
   VetProduct,
 } from './sync-types';
@@ -300,4 +301,22 @@ export function describePending(pending: readonly Changeset[], store: Store): Pe
     }
   }
   return items;
+}
+
+/**
+ * Describe lo APARTADO: el motivo que dio el servidor más el contenido del changeset en palabras.
+ *
+ * El contenido se arma con `describePending` sobre ese único changeset, a propósito: la persona
+ * tiene que reconocer su propio trabajo —«Pesaje · 412 kg», «Servicio»— para poder decidir si lo
+ * reintenta o lo descarta. Un `seq` y un código de error no alcanzan para tomar esa decisión.
+ */
+export function describeQuarantine(apartados: readonly QuarantinedChangeset[], store: Store): QuarantineItem[] {
+  return apartados.map((q) => ({
+    seq: q.changeset.seq,
+    code: q.code,
+    title: q.title,
+    detail: q.detail,
+    at: q.at,
+    contenido: describePending([q.changeset], store),
+  }));
 }

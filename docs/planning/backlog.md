@@ -11,7 +11,7 @@ Tareas pendientes, priorizadas, con criterios de aceptación verificables.
 | | Qué significa | Cuántas hay |
 |---|---|---|
 | **P0** | Riesgo real de pérdida de datos o de dejar el sistema inusable. Se atiende antes que nada | 2 |
-| **P1** | Rompe una promesa del producto o bloquea el avance | 6 |
+| **P1** | Rompe una promesa del producto o bloquea el avance | 4 abiertas (B-03 y B-04 cerradas) |
 | **P2** | Mejora sustancial, sin urgencia | 7 |
 | **P3** | Conviene, no apura | 4 |
 
@@ -74,49 +74,74 @@ verificó en navegador o con tests, y el adaptador de SQLite ni siquiera corre e
 
 ## P1 — Rompe una promesa o bloquea
 
-### B-03 · Cuarentena para el changeset que el servidor rechaza
+### B-03 · Cuarentena para el changeset que el servidor rechaza — **CERRADA**
 
-**Descripción.** Hoy un push rechazado por permisos o por tabla desconocida se reintenta cada 60
-segundos para siempre y **la cola entera deja de drenar**, incluida la parte sana.
+**Descripción.** Un push rechazado por permisos o por tabla desconocida se reintentaba cada 60
+segundos para siempre y **la cola entera dejaba de drenar**, incluida la parte sana.
 
-**Justificación.** Un cambio de rol mientras alguien está en el potrero deja 40 pesadas legítimas
-sin subir, sin más salida que borrar la base local.
+**Justificación.** Un cambio de rol mientras alguien está en el potrero dejaba 40 pesadas
+legítimas sin subir, sin más salida que borrar la base local.
 
-**Dependencias.** Toca el contrato del servidor y la pantalla de Sincronización.
+**Criterios de aceptación — cómo se cumplieron.**
+1. ✅ `rejected: [{ seq, code, title, detail }]` en la respuesta del push. Códigos estables:
+   `sync.sin_permiso`, `sync.tabla_desconocida`, `sync.unsupported_op`.
+2. ✅ `SyncDevice.sync` mueve el rechazado a cuarentena y la cola drena. Probado en
+   `packages/sync-core/src/quarantine.test.ts` (el segundo push no manda nada).
+3. ✅ Tarjeta «Apartado sin subir» en la pantalla de Sincronización, con el motivo, qué hacer y
+   el contenido en palabras («Pesaje · 412 kg»), visible sin señal.
+4. ✅ Descartar pide dos toques; nada en el motor llama a `discardQuarantined` solo. Además
+   quedó **Reintentar**, para cuando la causa desaparece.
+5. ✅ `apps/api/src/modules/sync/sync-cuarentena.integration.test.ts`: la escena de O-3 con tres
+   pesadas y un servicio rechazado. Comprobado revirtiendo `sync.service.ts`: 3 de 5 tests fallan
+   sin el arreglo.
 
-**Criterios de aceptación.**
-1. El servidor identifica **cuál** changeset rechazó y por qué, con código estable.
-2. El cliente aparta ese changeset y sigue subiendo el resto.
-3. La pantalla de Sincronización lo muestra con su motivo.
-4. Descartarlo exige un acto explícito de la persona; nunca en silencio.
-5. Hay prueba de que un lote mixto sube la parte permitida y aparta la otra.
+**El riesgo se respetó.** La unidad de rechazo sigue siendo el changeset entero: nunca se aplica
+parcialmente. Y un cliente que no declara `supports_quarantine` recibe el rechazo del push completo
+igual que antes — sin eso, una app vieja borraría en silencio lo que el servidor apartó.
 
-**Riesgos.** Aceptar parcialmente un push es exactamente lo que el diseño actual evita a propósito.
-La cuarentena debe preservar esa garantía: el changeset rechazado **no se aplica parcialmente**.
+**Lo que no cubre:** lo apartado sigue viéndose aplicado en el teléfono. Anotado como
+[DT-18](technical-debt.md#dt-18).
 
-**Estado:** abierto · **Deuda:** [DT-2](technical-debt.md#dt-2)
+**Estado:** cerrada · **Deuda:** [DT-2](technical-debt.md#dt-2) resuelta
 
 ---
 
-### B-04 · Cola offline para las fotos
+### B-04 · Cola offline para las fotos — **CERRADA**
 
-**Descripción.** `FotosDelAnimal` sube por HTTP directo. Sin señal la foto falla y no queda nada.
+**Descripción.** `FotosDelAnimal` subía por HTTP directo. Sin señal la foto fallaba y no quedaba
+nada.
 
-**Justificación.** Es la única captura que no cumple la promesa del resto de la app, y la foto de
+**Justificación.** Era la única captura que no cumplía la promesa del resto de la app, y la foto de
 una lesión en el corral no se puede volver a tomar al día siguiente.
 
-**Dependencias.** Conviene resolver B-06 (S3) antes, o las fotos encoladas se perderán igual en el
-siguiente despliegue.
+**Criterios de aceptación — cómo se cumplieron.**
+1. ✅ La foto se encola y **se ve, con su imagen**, en la ficha del animal y en Sincronización,
+   marcada «En espera». No un contador: la miniatura, que es cómo la persona reconoce lo que sacó.
+2. ✅ Tabla propia `photo_queue` en SQLite. El `savePhoto` se **espera** antes de decir que quedó
+   guardada, al revés que las mutaciones del motor: una foto que la persona cree a salvo y no lo
+   está es el peor desenlace posible.
+3. ✅ Se drena después de cada sync exitoso — `lastSyncAt` es la mejor evidencia de que hay red.
+   De a una, la más vieja primero, y se detiene en el primer fallo pasajero para no gastar radio
+   y batería cuando ya se sabe que no hay señal.
+4. ✅ `TECHO_BYTES` = 24 MB (~80 fotos ya achicadas). Se avisa al 75% y **se consulta antes de
+   abrir la cámara**: enterarse de que no hay lugar con la foto ya sacada es perderla igual.
 
-**Criterios de aceptación.**
-1. Una foto tomada sin señal queda en cola y se ve como pendiente.
-2. Sobrevive a cerrar la app.
-3. Sube sola al recuperar señal.
-4. Hay un techo de espacio y se avisa al alcanzarlo.
+**El riesgo se respetó.** El techo entró con la primera versión, no «más adelante». Lo rechazado
+también cuenta para el techo: si no contara, tres fotos rechazadas y olvidadas lo dejarían sin
+sentido.
 
-**Riesgos.** Las fotos son grandes: encolar sin límite llena el teléfono. El techo no es opcional.
+**Más de lo que pedía.** Un rechazo definitivo del servidor (rol sin permiso, animal inexistente,
+imagen inválida) **aparta** la foto con su motivo en vez de trancar la cola, con Reintentar y
+Descartar — la misma regla que la cuarentena de [B-03](#b-03--cuarentena-para-el-changeset-que-el-servidor-rechaza--cerrada).
+Y `POST /animals/:id/photos` pasó a ser **idempotente**: el vínculo con el animal ya no se duplica
+si la respuesta se pierde y la cola reintenta, que con una cola automática deja de ser una rareza.
 
-**Estado:** abierto · **Deuda:** [DT-5](technical-debt.md#dt-5)
+**Lo que NO cubre:** B-06 sigue abierto, así que la foto que **sí** sube termina en el disco del
+contenedor y se pierde en el próximo despliegue. La cola cumple su parte; el destino final no es
+suyo. Y una foto rechazada por `animal.not_found` necesita un toque de Reintentar
+([DT-19](technical-debt.md#dt-19)).
+
+**Estado:** cerrada · **Deuda:** [DT-5](technical-debt.md#dt-5) resuelta
 
 ---
 
@@ -144,8 +169,8 @@ es legítimo si se escribe por qué.
 **Descripción.** El entorno de control usa `STORAGE_DRIVER=local`: las fotos van al disco del
 contenedor y se pierden en cada despliegue.
 
-**Justificación.** Sin esto no se puede probar el ciclo de fotos de forma realista, y B-04 pierde
-sentido.
+**Justificación.** Sin esto no se puede probar el ciclo de fotos de forma realista: B-04 ya
+encola y sube, pero la foto que llega al servidor se pierde en el próximo despliegue.
 
 **Dependencias.** **Requiere acción humana en AWS.**
 

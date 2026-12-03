@@ -6,7 +6,7 @@
  * el transporte— para usar un tipo. Acá no hay nada ejecutable: solo interfaces.
  */
 import type { Op } from '@cowinance/sync-core';
-import type { AgendaItem } from './storage.types';
+import type { AgendaItem, ColaDeFotosStorage } from './storage.types';
 import type { CachedNotification } from './notification-cache';
 
 /** Forma cruda de un changeset en la respuesta de pull (wire, snake_case). */
@@ -88,6 +88,23 @@ export interface PendingItem {
   tag?: string;
 }
 
+/**
+ * Un changeset APARTADO, listo para mostrar: el motivo que dio el servidor y qué contenía.
+ *
+ * El contenido se describe con la misma función que la cola pendiente a propósito: la persona
+ * tiene que reconocer su propio trabajo («Pesaje · 412 kg»), no leer un identificador.
+ */
+export interface QuarantineItem {
+  seq: number;
+  /** Código estable del servidor (`sync.sin_permiso`, `sync.unsupported_op`, ...). */
+  code: string;
+  title: string;
+  detail?: string;
+  /** Cuándo lo rechazó el servidor (ISO). */
+  at: string;
+  contenido: PendingItem[];
+}
+
 export interface ServerConflict {
   id: string;
   conflict_type: string;
@@ -134,6 +151,14 @@ export interface SyncCtx {
   lastSyncResult?: string;
   storageEngine: string;
   /**
+   * Persistencia de la cola de fotos (B-04), expuesta como puerto ANGOSTO.
+   *
+   * La cola de fotos vive en su propio provider porque una foto no viaja por el motor de
+   * sincronización. Lo único que necesita del motor es dónde guardar, y recibe solo eso: no puede
+   * tocar la cola de changesets, ni el cursor, ni la meta.
+   */
+  almacenDeFotos: ColaDeFotosStorage;
+  /**
    * Escrituras locales que no entraron al disco, con el motivo de la última. Null es lo normal.
    *
    * Mientras no sea null, lo capturado en esta sesión puede estar SOLO en memoria: se ve en la
@@ -141,6 +166,13 @@ export interface SyncCtx {
    */
   falloDePersistencia: { fallos: number; detalle: string } | null;
   pendingCount: number;
+  /**
+   * Changesets que el servidor apartó con un motivo. Cero es lo normal.
+   *
+   * No se suman a `pendingCount`: no van a subir por reintentarlos solos, y contarlos como
+   * pendientes haría que la pantalla prometiera un drenaje que nunca llega.
+   */
+  quarantinedCount: number;
   offlineSim: boolean;
   syncing: boolean;
   version: number;
@@ -241,6 +273,18 @@ export interface SyncCtx {
   /** Nota libre (P5-2): un event op sobre animal_events (event_type='note'); no emite vacías. */
   captureNote: (animalId: string, text: string) => void;
   pendingDetail: () => PendingItem[];
+  /** Lo apartado, con motivo y contenido legible. Visible sin señal: sale del store local. */
+  quarantineDetail: () => QuarantineItem[];
+  /**
+   * Devuelve un changeset apartado a la cola y sincroniza. Para cuando la causa se arregló: le
+   * devolvieron el rol, o actualizó la app.
+   */
+  retryQuarantined: (seq: number) => void;
+  /**
+   * Descarta un changeset apartado. **Acto explícito de la persona y sin vuelta atrás**: nada en
+   * el motor lo llama solo.
+   */
+  discardQuarantined: (seq: number) => void;
   fetchConflicts: () => Promise<ServerConflict[] | { error: string }>;
   resolveConflict: (conflictId: string) => Promise<boolean>;
   syncNow: () => Promise<{ pushed: number; pulled: number } | { error: string }>;

@@ -86,23 +86,23 @@ completa de trabajo en este sistema.
 | Parte | Estado |
 |---|---|
 | Stack con TLS | **Funcionando** |
-| Almacenamiento de fotos | **`local`** — se pierden en cada despliegue. Falta bucket S3 privado + usuario IAM |
+| Almacenamiento de fotos | **`local`** — la foto ya no se pierde en el teléfono (B-04), pero la que sube se pierde en cada despliegue. Falta bucket S3 privado + usuario IAM |
 | Correo | **`log`** — se imprime en el log. Sin SMTP no hay verificación de email ni reset de contraseña |
 
 ### Sincronización offline
 
-Auditada el 12-11 con ocho hallazgos. **Tres corregidos**, cinco abiertos:
+Auditada el 12-11 con ocho hallazgos. **Cinco corregidos**, tres abiertos:
 
 | | Estado |
 |---|---|
 | O-1 · Captura durante un push en vuelo se perdía | ✅ corregido, con tests y comprobación por mutación |
 | O-2 · Dos syncs simultáneos revocaban la sesión | ✅ corregido, verificado de punta a punta |
 | O-4 · Fallos de escritura invisibles | ✅ ahora visibles y persistentes |
-| O-3 · Un changeset rechazado tranca la cola | Abierto — [DT-2](technical-debt.md#dt-2) |
+| O-3 · Un changeset rechazado tranca la cola | ✅ corregido, con cuarentena y tests |
 | O-5 · Sin tope a la deriva del reloj | Abierto — [DT-6](technical-debt.md#dt-6) |
 | O-6 · El pull no drena | Abierto — [DT-7](technical-debt.md#dt-7) |
 | O-7 · Refresh de 7 días | Abierto, **decisión de producto** |
-| O-8 · Fotos sin cola offline | Abierto — [DT-5](technical-debt.md#dt-5) |
+| O-8 · Fotos sin cola offline | ✅ corregido (B-04) — cola propia con techo, no el motor de sync |
 
 ---
 

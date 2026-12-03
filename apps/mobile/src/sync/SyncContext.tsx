@@ -15,6 +15,7 @@ import { registrarFallo } from '../errors/crash-store';
 import type { DeviceStorage, PersistedMeta, AgendaItem } from './storage.types';
 import {
   describePending,
+  describeQuarantine,
   effectiveWithdrawal,
   findAnimalByTag,
   findOpenPregnancy,
@@ -58,6 +59,7 @@ export type {
   LocalPregnancy,
   LotRow,
   PendingItem,
+  QuarantineItem,
   ServerConflict,
   SyncCtx,
   TaskRow,
@@ -101,6 +103,11 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   const [offlineSim, setOfflineSimState] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
+  /**
+   * Lo que el servidor apartó. Aparte del contador de pendientes y no sumado a él: lo apartado no
+   * sube por esperar, y mezclarlos diría que la cola va a drenar cuando no va a drenar.
+   */
+  const [quarantinedCount, setQuarantinedCount] = useState(0);
   const [lastSyncResult, setLastSyncResult] = useState<string>();
   /**
    * Lo que el disco NO pudo guardar. Null mientras todo escriba bien, que es siempre salvo
@@ -117,9 +124,10 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
    * todos con él.
    */
   const bump = useCallback(() => {
-    // El contador de pendientes también sale del dispositivo, que es mutable: se refresca acá,
-    // en el mismo punto en que ya se avisaba que algo cambió.
+    // Los contadores también salen del dispositivo, que es mutable: se refrescan acá, en el mismo
+    // punto en que ya se avisaba que algo cambió.
     setPendingCount(deviceRef.current?.pendingCount ?? 0);
+    setQuarantinedCount(deviceRef.current?.quarantinedCount ?? 0);
     setVersion((v) => v + 1);
   }, []);
 
@@ -221,12 +229,27 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       push: async (changesets: Changeset[]): Promise<PushResult> => {
         const res = await authFetch(`/sync/push`, {
           method: 'POST',
-          body: JSON.stringify({ device_id: metaRef.current!.serverDeviceId, changesets }),
+          /**
+           * `supports_quarantine` le dice al servidor que esta app sabe apartar un changeset
+           * rechazado. Sin esa declaración el servidor rechaza el push COMPLETO, como siempre.
+           *
+           * Es la bandera la que hace segura la compatibilidad, no la buena voluntad: un cliente
+           * que no sabe de cuarentena saca de su cola todo lo que el servidor contestó con 2xx,
+           * así que una respuesta con rechazados le haría borrar en silencio justo lo que hay que
+           * conservar. Con el APK repartido a mano, en el campo hay versiones que no controlamos.
+           */
+          body: JSON.stringify({ device_id: metaRef.current!.serverDeviceId, changesets, supports_quarantine: true }),
         });
         if (!res.ok) throw new Error(`push → ${res.status}`);
         const j = await res.json();
         pushConflictsRef.current += (j.conflicts ?? []).length;
-        return { accepted: j.accepted, deduped: j.deduped, conflicts: j.conflicts ?? [], serverCursor: j.server_cursor };
+        return {
+          accepted: j.accepted,
+          deduped: j.deduped,
+          rejected: j.rejected ?? [],
+          conflicts: j.conflicts ?? [],
+          serverCursor: j.server_cursor,
+        };
       },
       pull: async (after: number): Promise<PullResult> => {
         const res = await authFetch(`/sync/pull?device_id=${metaRef.current!.serverDeviceId}&cursor=${after}`);
@@ -298,7 +321,15 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         const conflictNote = pushConflictsRef.current
           ? ` · ${pushConflictsRef.current} conflicto${pushConflictsRef.current === 1 ? '' : 's'} en revisión`
           : '';
-        setLastSyncResult(`Sync OK — ${result.pushed} subidos, ${result.pulled} recibidos${conflictNote}`);
+        // Lo apartado se nombra en el resultado del sync: es la única señal inmediata de que algo
+        // quedó sin subir. Decir solo «Sync OK» con un changeset en cuarentena sería mentir.
+        const apartados = deviceRef.current?.quarantinedCount ?? 0;
+        const quarantineNote = apartados
+          ? ` · ${apartados} apartado${apartados === 1 ? '' : 's'} sin subir`
+          : '';
+        setLastSyncResult(
+          `Sync OK — ${result.pushed} subidos, ${result.pulled} recibidos${conflictNote}${quarantineNote}`,
+        );
         bump();
         return result;
       } catch (e: any) {
@@ -534,8 +565,10 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       lastSyncAt: metaVisible?.lastSyncAt,
       lastSyncResult,
       storageEngine: almacen.engine,
+      almacenDeFotos: almacen,
       falloDePersistencia,
       pendingCount,
+      quarantinedCount,
       offlineSim,
       syncing,
       version,
@@ -624,6 +657,25 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
 
       pendingDetail: () => describePending(deviceRef.current?.pendingChangesets ?? [], store()),
 
+      quarantineDetail: () => describeQuarantine(deviceRef.current?.quarantinedChangesets ?? [], store()),
+
+      // Vuelve a la cola y se sincroniza enseguida: la persona acaba de decir que la causa se
+      // arregló, y hacerla esperar el ciclo de 60 s no agrega nada.
+      retryQuarantined: (seq: number) => {
+        const d = deviceRef.current;
+        if (!d || !d.retryQuarantined(seq)) return;
+        bump();
+        scheduleSync();
+      },
+
+      // Sin confirmación acá: la pantalla ya la pide (dos toques). Este es el punto donde se
+      // ejecuta una decisión ya tomada, y repetir la pregunta en dos capas la vuelve rutina.
+      discardQuarantined: (seq: number) => {
+        const d = deviceRef.current;
+        if (!d || !d.discardQuarantined(seq)) return;
+        bump();
+      },
+
       fetchConflicts: async () => {
         if (offlineRef.current) return { error: 'Sin señal — los conflictos se revisan con conexión' };
         try {
@@ -657,7 +709,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         init();
       },
     };
-  }, [status, errorMsg, version, metaVisible, pendingCount, falloDePersistencia, almacen, offlineSim, syncing, lastSyncResult, syncNow, setOfflineSim, scheduleSync, init, login, logout, switchOrganization, authFetch, markNotificationRead, refreshNotifications, scheduleNotificationsRefresh, syncPushToken, aplicarMeta, bump]);
+  }, [status, errorMsg, version, metaVisible, pendingCount, quarantinedCount, falloDePersistencia, almacen, offlineSim, syncing, lastSyncResult, syncNow, setOfflineSim, scheduleSync, init, login, logout, switchOrganization, authFetch, markNotificationRead, refreshNotifications, scheduleNotificationsRefresh, syncPushToken, aplicarMeta, bump]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
