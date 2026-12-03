@@ -17,7 +17,7 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | [DT-2](#dt-2) | ~~Un changeset rechazado tranca la cola para siempre~~ | **Resuelta** | — |
 | [DT-3](#dt-3) | La web tiene 37.000 líneas y casi ninguna prueba | **Alta** | Grande |
 | [DT-4](#dt-4) | `nodemailer` con vulnerabilidad alta en producción | Media | Chico |
-| [DT-5](#dt-5) | Las fotos no tienen cola offline | Media | Medio |
+| ~~[DT-5](#dt-5)~~ | ~~Las fotos no tienen cola offline~~ — **resuelta** (B-04) | — | — |
 | [DT-6](#dt-6) | Sin tope a la deriva del reloj | Media | Chico |
 | [DT-7](#dt-7) | El pull no drena la cola remota | Media | Chico |
 | [DT-8](#dt-8) | `ops` decide despliegues y no tiene pruebas | Media | Chico |
@@ -29,6 +29,7 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | [DT-14](#dt-14) | El DDL declara 9 columnas `geography` que nunca llegan a la base | Media | Medio |
 | [DT-15](#dt-15) | 7 tablas con `tenant_id` fuera de `RLS_TABLES`, sin razón escrita | **Alta** | Chico |
 | [DT-18](#dt-18) | Lo apartado sigue viéndose aplicado en el teléfono | Baja | Grande |
+| [DT-19](#dt-19) | La foto de un animal que el servidor no conoce exige un toque | Baja | Chico |
 
 ---
 
@@ -140,15 +141,30 @@ servicio de correo tiene pruebas, así que la red está puesta.
 
 <a id="dt-5"></a>
 
-## DT-5 · Las fotos no tienen cola offline
+## DT-5 · Las fotos no tienen cola offline — **RESUELTA** (B-04)
 
-Hallazgo **O-8**. `FotosDelAnimal.tsx` llama a `authFetch` directo. Sin señal, la foto falla y no
-queda nada.
+Hallazgo **O-8**. `FotosDelAnimal.tsx` llamaba a `authFetch` directo. Sin señal, la foto fallaba y
+no quedaba nada: era la **única captura que no cumplía la promesa del resto de la app**.
 
-Es la **única captura que no cumple la promesa del resto de la app**, y la foto de una lesión en el
-corral es justamente lo que no se puede volver a tomar al día siguiente.
+**Cómo se resolvió.** Cola propia, no el motor de sincronización. Esa distinción es el fondo del
+asunto y conviene que quede escrita: el motor mueve filas y hechos, cada operación con su HLC y su
+`seq`, y resuelve conflictos campo por campo. Una foto no tiene nada de eso — no se fusiona, no
+tiene conflicto, y pesa mil veces más que una pesada. Meterla en un changeset habría cambiado el
+protocolo, el tamaño de la cola y el costo de cada push. Lo que faltaba no era meterlas al motor:
+era darles la misma garantía por su propio camino.
 
-El módulo `media` es además el único de la API sin pruebas de integración.
+- `apps/mobile/src/media/cola-de-fotos.ts` — todas las decisiones, módulo **puro**: qué entra, en
+  qué orden sale, qué fallo se reintenta y cuál se aparta. 21 tests.
+- Tabla `photo_queue` en SQLite, con la imagen en base64. **No** un archivo en el sistema de
+  archivos: la foto sale del directorio de cache de la cámara, que el sistema operativo puede
+  vaciar cuando le falta espacio, y entonces la fila apuntaría a una foto que ya no existe.
+- Techo de 24 MB, consultado **antes** de abrir la cámara.
+
+**La segunda mitad de esta deuda también se cerró:** `media` ya no es el único módulo de la API sin
+pruebas de integración (`media.integration.test.ts`, 9 casos contra PostgreSQL real). El test
+unitario que existía lo decía en su propio comentario — «subir y listar sí necesitan base y queda
+para integración» — y eso quedó pendiente lo suficiente como para que la idempotencia del
+vínculo pasara inadvertida todo este tiempo.
 
 ---
 
@@ -343,6 +359,35 @@ desde el servidor y la discrepancia desaparece.
 **Gravedad baja** porque lo apartado es, por definición, algo que el rol no debería haber podido
 capturar: la app ya oculta las capturas que el rol no permite usando las capacidades del bootstrap,
 así que llegar acá exige un cambio de rol a mitad de jornada o una app desactualizada.
+
+---
+
+<a id="dt-19"></a>
+
+## DT-19 · La foto de un animal que el servidor no conoce exige un toque
+
+**Gravedad: baja.** No se pierde nada; hay que apretar un botón.
+
+**La escena.** Alguien da de alta un animal en el corral sin señal y le saca una foto enseguida. El
+animal existe con un id generado por el teléfono, pero el servidor todavía no lo conoce. Si la cola
+de fotos intenta subir **antes** de que el alta del animal llegue, el servidor contesta 404
+`animal.not_found`, que es un rechazo definitivo: la foto se aparta y queda esperando que la
+persona toque **Reintentar**.
+
+**Por qué casi nunca pasa.** La cola se drena justo *después* de un sync exitoso, así que para
+cuando se intenta la foto, el alta del animal ya viajó en el mismo ciclo. Hace falta que el
+changeset del alta haya quedado en cuarentena, o que se encienda la señal sin que llegue a
+sincronizar, para que se cruce.
+
+**Por qué no se reintenta solo.** Sería fácil reencolar automáticamente lo rechazado con
+`animal.not_found` tras cada sync, y es tentador. Pero para un animal realmente borrado eso es un
+reintento por sync para siempre — justo lo que la cuarentena de B-03 vino a eliminar. Entre un
+bucle silencioso y un botón, el botón: la pantalla dice exactamente qué hacer
+(«sincronizá primero y reintentá»).
+
+**Cómo se arreglaría bien.** Reintentar una vez cuando el alta de **ese** animal se confirma
+aplicada, no en cada sync. Exige que la cola de fotos sepa del resultado del push changeset por
+changeset, que hoy no sabe y no debería tener que saber.
 
 ---
 

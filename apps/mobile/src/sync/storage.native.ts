@@ -6,6 +6,7 @@
  */
 import * as SQLite from 'expo-sqlite';
 import type { Changeset, DeviceMutation, QuarantinedChangeset, SerializedDevice } from '@cowinance/sync-core';
+import type { FotoEnCola } from '@/media/cola-de-fotos';
 import type { DeviceStorage, PersistedMeta } from './storage.types';
 import { crearColaDeEscritura } from './cola-de-escritura';
 
@@ -28,6 +29,16 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS quarantine (
     seq INTEGER PRIMARY KEY, changeset TEXT NOT NULL,
     code TEXT NOT NULL, title TEXT NOT NULL, detail TEXT, at TEXT NOT NULL
+  );
+  -- Fotos esperando señal (B-04). La imagen va ACÁ, en base64, y no como archivo en el sistema de
+  -- archivos: el directorio de cache del que sale la foto de la cámara lo puede vaciar el
+  -- sistema operativo cuando le falta espacio, y entonces la fila apuntaría a una foto que ya
+  -- no existe.
+  -- Una foto de 300 KB son ~400 KB de texto, y el techo de la cola los acota.
+  CREATE TABLE IF NOT EXISTS photo_queue (
+    id TEXT PRIMARY KEY, animal_id TEXT NOT NULL, data_url TEXT NOT NULL,
+    bytes INTEGER NOT NULL, taken_at TEXT NOT NULL, estado TEXT NOT NULL,
+    intentos INTEGER NOT NULL, motivo TEXT, code TEXT
   );
 `;
 
@@ -157,6 +168,68 @@ export function createStorage(): DeviceStorage {
       }
       return serialized;
     },
+    /**
+     * ORDEN DE CAPTURA, y por eso NO se ordena por `rowid`.
+     *
+     * Las fotos se guardan con `INSERT OR REPLACE`, que borra y reinserta la fila: el `rowid`
+     * cambia en cada actualización de estado, así que ordenar por él pondría la foto que acaba de
+     * fallar al final de la cola. Con `taken_at` —ISO, donde el orden alfabético es el
+     * cronológico— y el `id` para desempatar, el orden no depende de cuántas veces se intentó.
+     */
+    async loadPhotoQueue() {
+      if (!db) return [];
+      const filas = await db.getAllAsync<{
+        id: string;
+        animal_id: string;
+        data_url: string;
+        bytes: number;
+        taken_at: string;
+        estado: string;
+        intentos: number;
+        motivo: string | null;
+        code: string | null;
+      }>('SELECT * FROM photo_queue ORDER BY taken_at, id');
+      return filas.map(
+        (f): FotoEnCola => ({
+          id: f.id,
+          animalId: f.animal_id,
+          dataUrl: f.data_url,
+          bytes: f.bytes,
+          takenAt: f.taken_at,
+          estado: f.estado === 'rechazada' ? 'rechazada' : 'pendiente',
+          intentos: f.intentos,
+          motivo: f.motivo ?? undefined,
+          code: f.code ?? undefined,
+        }),
+      );
+    },
+    async savePhoto(foto) {
+      if (!db) return;
+      // Pasa por la cola de escritura como todo lo demás —así un disco lleno se CUENTA en vez de
+      // fallar en silencio— pero se espera el vaciado: quien saca la foto tiene que saber si quedó.
+      enqueue(
+        () =>
+          db!.runAsync(
+            'INSERT OR REPLACE INTO photo_queue (id, animal_id, data_url, bytes, taken_at, estado, intentos, motivo, code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            foto.id,
+            foto.animalId,
+            foto.dataUrl,
+            foto.bytes,
+            foto.takenAt,
+            foto.estado,
+            foto.intentos,
+            foto.motivo ?? null,
+            foto.code ?? null,
+          ),
+        'foto',
+      );
+      await cola.vaciar();
+    },
+    async deletePhoto(id) {
+      if (!db) return;
+      enqueue(() => db!.runAsync('DELETE FROM photo_queue WHERE id = ?', id), 'foto:borrar');
+      await cola.vaciar();
+    },
     attach(device) {
       enqueue(() => setKv('device_id', device.deviceId), 'device_id');
       // La etiqueta dice QUÉ se estaba guardando: una fila del hato, un hecho capturado, un
@@ -166,7 +239,9 @@ export function createStorage(): DeviceStorage {
     },
     async reset() {
       if (!db) return;
-      await db.execAsync('DELETE FROM kv; DELETE FROM rows; DELETE FROM events; DELETE FROM pending; DELETE FROM quarantine;');
+      await db.execAsync(
+        'DELETE FROM kv; DELETE FROM rows; DELETE FROM events; DELETE FROM pending; DELETE FROM quarantine; DELETE FROM photo_queue;',
+      );
       cola.reiniciar();
     },
   };

@@ -6,10 +6,12 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { SerializedDevice, SyncDevice } from '@cowinance/sync-core';
 import type { DeviceStorage, PersistedMeta } from './storage.types';
+import type { FotoEnCola } from '@/media/cola-de-fotos';
 import { crearColaDeEscritura } from './cola-de-escritura';
 
 const DEVICE_KEY = 'cowinance.device.v1';
 const META_KEY = 'cowinance.meta.v1';
+const FOTOS_KEY = 'cowinance.fotos.v1';
 
 export function createStorage(): DeviceStorage {
   let device: SyncDevice | null = null;
@@ -45,6 +47,24 @@ export function createStorage(): DeviceStorage {
       const raw = await AsyncStorage.getItem(DEVICE_KEY);
       return raw ? (JSON.parse(raw) as SerializedDevice) : null;
     },
+    // La cola de fotos entera en una clave: en el harness no hace falta nada más fino, y el
+    // adaptador nativo —el que corre en un teléfono— sí guarda fila por fila.
+    async loadPhotoQueue() {
+      const raw = await AsyncStorage.getItem(FOTOS_KEY);
+      return raw ? (JSON.parse(raw) as FotoEnCola[]) : [];
+    },
+    async savePhoto(foto) {
+      const actuales = await almacen.loadPhotoQueue();
+      const resto = actuales.filter((f) => f.id !== foto.id);
+      // Reemplaza en su lugar para no alterar el orden de captura al actualizar un estado.
+      const i = actuales.findIndex((f) => f.id === foto.id);
+      const proximas = i < 0 ? [...resto, foto] : [...resto.slice(0, i), foto, ...resto.slice(i)];
+      await AsyncStorage.setItem(FOTOS_KEY, JSON.stringify(proximas));
+    },
+    async deletePhoto(id) {
+      const actuales = await almacen.loadPhotoQueue();
+      await AsyncStorage.setItem(FOTOS_KEY, JSON.stringify(actuales.filter((f) => f.id !== id)));
+    },
     attach(d) {
       device = d;
       d.listener = () => {
@@ -55,7 +75,7 @@ export function createStorage(): DeviceStorage {
     async reset() {
       device = null;
       cola.reiniciar();
-      await AsyncStorage.multiRemove([DEVICE_KEY, META_KEY]);
+      await AsyncStorage.multiRemove([DEVICE_KEY, META_KEY, FOTOS_KEY]);
     },
   };
   return almacen;

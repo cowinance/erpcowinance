@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
@@ -8,14 +8,24 @@ import { CapturaDeFoto } from '@/camara/CapturaDeFoto';
 import { useStyles, useTheme, type Theme } from '@/useTheme';
 import { describirTamano, motivoParaNoSubir } from './foto-reglas';
 import { prepararFoto } from './preparar-foto';
+import { useColaDeFotos } from './ColaDeFotosContext';
+import { FotoRechazada, MiniaturaEnEspera } from './FotoEnEspera';
+import { fotosDe } from './cola-de-fotos';
 
 /**
- * Fotos del animal, contra el módulo `media` de la API — que estaba construido y sin usar.
+ * Fotos del animal, contra el módulo `media` de la API.
  *
- * **Las fotos NO van por el motor de sincronización, y eso se dice en pantalla.** El motor mueve
- * filas y eventos, no archivos: meter una foto de 300 KB en un changeset cambiaría el protocolo y
- * el tamaño de la cola. Entonces una foto se sube en el momento o no se sube, y la persona tiene
- * que saberlo ANTES de sacarla — no descubrirlo cuando vuelve al casco y la foto no está.
+ * **Las fotos ahora QUEDAN si no hay señal** (B-04, hallazgo O-8). Antes esta pantalla llamaba a
+ * `authFetch` directo: la foto fallaba y no quedaba nada. Era la única captura de la app que no
+ * cumplía la promesa del resto, y la foto de una lesión en el corral es justamente la que no se
+ * puede volver a sacar al día siguiente.
+ *
+ * Siguen SIN viajar por el motor de sincronización, que eso no cambió y no debía cambiar: el motor
+ * mueve filas y hechos con HLC y `seq`, y una foto no se fusiona ni tiene conflicto. Tiene su
+ * propia cola, con su propio techo. Ver `cola-de-fotos.ts`.
+ *
+ * Lo que la pantalla muestra, y que antes no existía: lo que está esperando señal se ve, con la
+ * imagen a la vista — no como un número. Es cómo la persona reconoce su propio trabajo.
  */
 
 interface FotoRemota {
@@ -33,13 +43,15 @@ export function FotosDelAnimal({ animalId }: { animalId: string }) {
   const T = useTheme();
   const styles = useStyles(makeStyles);
   const sync = useSync();
+  const cola = useColaDeFotos();
   const [fotos, setFotos] = useState<FotoRemota[] | null>(null);
   const [sacando, setSacando] = useState(false);
-  const [subiendo, setSubiendo] = useState(false);
+  const [preparando, setPreparando] = useState(false);
   const [aviso, setAviso] = useState('');
 
   const puedeVer = sync.puede('hato', 'read');
   const puedeSubir = sync.puede('hato', 'write');
+  const enEspera = fotosDe(cola.fotos, animalId);
 
   const cargar = useCallback(async () => {
     if (!puedeVer) return;
@@ -60,52 +72,87 @@ export function FotosDelAnimal({ animalId }: { animalId: string }) {
     cargar();
   }, [cargar]);
 
-  async function subir(uri: string, ancho: number, alto: number) {
+  /**
+   * Cuando la cola TERMINA de vaciarse, la foto ya está en el servidor: se vuelve a pedir la lista
+   * para que la miniatura local dé lugar a la de verdad.
+   *
+   * Se compara contra la cuenta anterior y no se mira solo si hoy hay cero. `cargar` cambia de
+   * identidad en cada `bump()` del motor —o sea en cada captura de cualquier pantalla—, así que
+   * una condición de «hay cero» dispararía un GET de fotos cada vez que alguien pesa un animal.
+   * Lo que interesa es la transición de «había esperando» a «ya no».
+   */
+  const enEsperaAntes = useRef(0);
+  useEffect(() => {
+    const seVacio = enEsperaAntes.current > 0 && enEspera.length === 0;
+    enEsperaAntes.current = enEspera.length;
+    if (seVacio) cargar();
+  }, [enEspera.length, cargar]);
+
+  /** Antes de abrir la cámara: si no hay lugar, se dice ahora y no con la foto ya sacada. */
+  function intentarSacar() {
+    const sinLugar = cola.motivoParaNoSacar();
+    if (sinLugar) {
+      setAviso(sinLugar);
+      return;
+    }
+    setAviso('');
+    setSacando(true);
+  }
+
+  async function encolarFoto(uri: string, ancho: number, alto: number) {
     setSacando(false);
-    setSubiendo(true);
+    setPreparando(true);
     setAviso('');
     try {
       const lista = await prepararFoto(uri, ancho, alto);
+      // El techo del servidor se sigue comprobando acá: encolar una foto que el servidor va a
+      // rechazar por tamaño es ocupar el teléfono para nada.
       const motivo = motivoParaNoSubir(lista.dataUrl);
       if (motivo) {
         setAviso(motivo);
         return;
       }
-      const r = await sync.authFetch(`/animals/${animalId}/photos`, {
-        method: 'POST',
-        body: JSON.stringify({ data_url: lista.dataUrl, taken_at: new Date().toISOString() }),
-      });
-      if (!r.ok) {
-        const j = await r.json().catch(() => null);
-        setAviso(j?.message?.title ?? j?.title ?? 'No se pudo subir la foto.');
+      const sinLugar = await cola.encolar(animalId, lista.dataUrl, lista.bytes);
+      if (sinLugar) {
+        setAviso(sinLugar);
         return;
       }
-      setAviso(`Foto subida (${describirTamano(lista.bytes)}).`);
-      await cargar();
+      // Se dice QUÉ pasó con la foto, sin prometer que ya subió.
+      setAviso(
+        sync.offlineSim
+          ? `Foto guardada (${describirTamano(lista.bytes)}). Sube cuando haya señal.`
+          : `Foto guardada (${describirTamano(lista.bytes)}). Subiendo…`,
+      );
     } catch {
-      setAviso('No se pudo subir: la foto necesita conexión y no viaja en la cola de sincronización.');
+      setAviso('No se pudo guardar la foto en el teléfono.');
     } finally {
-      setSubiendo(false);
+      setPreparando(false);
     }
   }
 
   if (!puedeVer) return null;
 
   if (sacando) {
-    return <CapturaDeFoto onTomada={(f) => subir(f.uri, f.width, f.height)} onCerrar={() => setSacando(false)} />;
+    return <CapturaDeFoto onTomada={(f) => encolarFoto(f.uri, f.width, f.height)} onCerrar={() => setSacando(false)} />;
   }
+
+  const total = (fotos?.length ?? 0) + enEspera.length;
 
   return (
     <Card>
-      <Text style={styles.titulo}>Fotos {fotos ? `(${fotos.length})` : ''}</Text>
+      <Text style={styles.titulo}>Fotos {fotos ? `(${total})` : ''}</Text>
 
       {fotos === null ? (
         <Text style={styles.tenue}>Cargando…</Text>
-      ) : fotos.length === 0 ? (
+      ) : total === 0 ? (
         <Text style={styles.tenue}>Todavía no tiene fotos.</Text>
       ) : (
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: T.space['2'] }}>
-          {fotos.map((f) => (
+          {/* Lo que está esperando va PRIMERO: es lo recién sacado y lo que puede necesitar algo. */}
+          {enEspera.map((f) => (
+            <MiniaturaEnEspera key={f.id} foto={f} />
+          ))}
+          {(fotos ?? []).map((f) => (
             <View key={f.attachment_id}>
               <Image source={{ uri: urlDeFoto(f) }} style={styles.miniatura} contentFit="cover" transition={150} />
               {f.is_primary && (
@@ -118,15 +165,23 @@ export function FotosDelAnimal({ animalId }: { animalId: string }) {
         </ScrollView>
       )}
 
+      {/* Las rechazadas van en fila completa: tienen un motivo y dos decisiones. */}
+      {enEspera
+        .filter((f) => f.estado === 'rechazada')
+        .map((f) => (
+          <FotoRechazada key={f.id} foto={f} />
+        ))}
+
       {puedeSubir && (
         <>
           <Pressable
-            onPress={() => setSacando(true)}
-            disabled={subiendo || sync.offlineSim}
-            style={[styles.boton, (subiendo || sync.offlineSim) && { opacity: 0.4 }]}
+            onPress={intentarSacar}
+            disabled={preparando}
+            style={[styles.boton, preparando && { opacity: 0.4 }]}
             accessibilityRole="button"
+            accessibilityLabel="Sacar foto del animal"
           >
-            {subiendo ? (
+            {preparando ? (
               <ActivityIndicator color={T.brand700} />
             ) : (
               <>
@@ -135,12 +190,16 @@ export function FotosDelAnimal({ animalId }: { animalId: string }) {
               </>
             )}
           </Pressable>
-          {/* Dicho antes de sacarla, no después de que falle. */}
+          {/*
+            Dicho antes de sacarla. Lo que cambió respecto de la versión anterior: ya no avisa que
+            la foto se pierde sin señal, porque ya no se pierde.
+          */}
           <Text style={styles.tenue}>
             {sync.offlineSim
-              ? 'Sin señal no se pueden subir fotos: no viajan en la cola de sincronización.'
-              : 'Las fotos se suben en el momento; no quedan en la cola si no hay señal.'}
+              ? 'Sin señal la foto queda guardada en el teléfono y sube cuando haya.'
+              : 'Las fotos quedan guardadas en el teléfono hasta que suben.'}
           </Text>
+          {cola.aviso ? <Text style={styles.aviso}>{cola.aviso}</Text> : null}
         </>
       )}
 

@@ -37,7 +37,7 @@ el teléfono informa vacía.
 | **O-5** | No hay tope a la deriva del reloj del teléfono | Un teléfono con la hora adelantada gana todo conflicto para siempre | abierto |
 | **O-6** | El pull no drena: trae 500 changesets por sincronización | Tras semanas sin señal, los datos llegan de a tandas | abierto |
 | **O-7** | El refresh vence a los 7 días | Más de una semana sin cobertura y el teléfono queda inservible | decisión de producto |
-| **O-8** | Las fotos no tienen cola offline | La foto en el corral simplemente falla (ya documentado) | abierto |
+| **O-8** | Las fotos no tienen cola offline | La foto en el corral simplemente falla (ya documentado) | ✅ corregido |
 
 ---
 
@@ -247,12 +247,18 @@ de reuso de O-2. Persistir el token nuevo **antes** de usarlo cierra esa ventana
 
 ---
 
-## O-8 · Conocido — Las fotos no tienen cola offline
+## O-8 · Conocido — Las fotos no tienen cola offline — **CORREGIDO** (B-04)
 
-`apps/mobile/src/media/FotosDelAnimal.tsx` llama a `authFetch` directo. Sin señal, la foto falla y no
-queda nada. Ya está documentado como limitación en el README y en el plan; lo repito porque es la
-única captura que **no** cumple la promesa del resto de la app, y la foto de una lesión en el corral
-es justamente lo que no se puede volver a tomar al día siguiente.
+`apps/mobile/src/media/FotosDelAnimal.tsx` llamaba a `authFetch` directo. Sin señal, la foto fallaba
+y no quedaba nada. Estaba documentado como limitación en el README y en el plan; lo repetí porque
+era la única captura que **no** cumplía la promesa del resto de la app, y la foto de una lesión en
+el corral es justamente lo que no se puede volver a tomar al día siguiente.
+
+**Corregido con una cola propia, no con el motor de sincronización.** La foto queda en una tabla
+`photo_queue` de SQLite, se ve en pantalla con su imagen mientras espera, sube de a una tras cada
+sync exitoso y tiene un techo de 24 MB que se consulta antes de abrir la cámara. Un rechazo
+definitivo del servidor la aparta con su motivo en vez de trancar la cola, igual que un changeset
+en cuarentena. Ver [DT-5](../planning/technical-debt.md#dt-5), ya resuelta.
 
 ---
 

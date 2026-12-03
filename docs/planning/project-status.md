@@ -86,12 +86,12 @@ completa de trabajo en este sistema.
 | Parte | Estado |
 |---|---|
 | Stack con TLS | **Funcionando** |
-| Almacenamiento de fotos | **`local`** — se pierden en cada despliegue. Falta bucket S3 privado + usuario IAM |
+| Almacenamiento de fotos | **`local`** — la foto ya no se pierde en el teléfono (B-04), pero la que sube se pierde en cada despliegue. Falta bucket S3 privado + usuario IAM |
 | Correo | **`log`** — se imprime en el log. Sin SMTP no hay verificación de email ni reset de contraseña |
 
 ### Sincronización offline
 
-Auditada el 12-11 con ocho hallazgos. **Cuatro corregidos**, cuatro abiertos:
+Auditada el 12-11 con ocho hallazgos. **Cinco corregidos**, tres abiertos:
 
 | | Estado |
 |---|---|
@@ -102,7 +102,7 @@ Auditada el 12-11 con ocho hallazgos. **Cuatro corregidos**, cuatro abiertos:
 | O-5 · Sin tope a la deriva del reloj | Abierto — [DT-6](technical-debt.md#dt-6) |
 | O-6 · El pull no drena | Abierto — [DT-7](technical-debt.md#dt-7) |
 | O-7 · Refresh de 7 días | Abierto, **decisión de producto** |
-| O-8 · Fotos sin cola offline | Abierto — [DT-5](technical-debt.md#dt-5) |
+| O-8 · Fotos sin cola offline | ✅ corregido (B-04) — cola propia con techo, no el motor de sync |
 
 ---
 

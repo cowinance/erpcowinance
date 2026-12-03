@@ -6,7 +6,7 @@
  * el transporte— para usar un tipo. Acá no hay nada ejecutable: solo interfaces.
  */
 import type { Op } from '@cowinance/sync-core';
-import type { AgendaItem } from './storage.types';
+import type { AgendaItem, ColaDeFotosStorage } from './storage.types';
 import type { CachedNotification } from './notification-cache';
 
 /** Forma cruda de un changeset en la respuesta de pull (wire, snake_case). */
@@ -150,6 +150,14 @@ export interface SyncCtx {
   lastSyncAt?: string;
   lastSyncResult?: string;
   storageEngine: string;
+  /**
+   * Persistencia de la cola de fotos (B-04), expuesta como puerto ANGOSTO.
+   *
+   * La cola de fotos vive en su propio provider porque una foto no viaja por el motor de
+   * sincronización. Lo único que necesita del motor es dónde guardar, y recibe solo eso: no puede
+   * tocar la cola de changesets, ni el cursor, ni la meta.
+   */
+  almacenDeFotos: ColaDeFotosStorage;
   /**
    * Escrituras locales que no entraron al disco, con el motivo de la última. Null es lo normal.
    *

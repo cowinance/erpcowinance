@@ -16,6 +16,9 @@ import { useSyncRefresh } from '@/components/refresh';
 import { borrarFallos, leerFallos } from '@/errors/crash-store';
 import { formatCrashes, type CrashRecord } from '@/errors/crash-log';
 import { useStyles, useTheme, type Theme } from '@/useTheme';
+import { useColaDeFotos } from '@/media/ColaDeFotosContext';
+import { FotoRechazada, MiniaturaEnEspera } from '@/media/FotoEnEspera';
+import { TECHO_BYTES, describirBytes } from '@/media/cola-de-fotos';
 
 const CONFLICT_LABEL: Record<string, string> = {
   semantic: 'Semántico',
@@ -141,6 +144,58 @@ function ConflictRow({ c, onResolved }: { c: ServerConflict; onResolved: () => v
   );
 }
 
+/**
+ * Las fotos esperando señal (B-04).
+ *
+ * Tarjeta propia y NO sumada a «Pendiente de subir», aunque las dos sean colas que drenan: los
+ * changesets viajan juntos en un push y las fotos van de a una contra `media`, con su propio
+ * techo. Un solo número para las dos no correspondería a ninguna.
+ *
+ * Aparece solo si hay algo. Una tarjeta que dice «ninguna» todos los días entrena a ignorarla.
+ */
+function FotosEnCola() {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
+  const sync = useSync();
+  const cola = useColaDeFotos();
+  const rechazadas = cola.fotos.filter((f) => f.estado === 'rechazada');
+
+  if (cola.fotos.length === 0) return null;
+
+  return (
+    <Card>
+      <Text style={styles.cardTitle}>
+        Fotos esperando señal ({cola.pendientes}
+        {rechazadas.length ? ` · ${rechazadas.length} rechazada${rechazadas.length === 1 ? '' : 's'}` : ''})
+      </Text>
+      <Text style={{ fontSize: T.type.caption, color: T.ink3, marginBottom: T.space['2'] }}>
+        Las fotos no viajan en la cola de sincronización: suben de a una cuando hay señal. Ocupan{' '}
+        {describirBytes(cola.bytesUsados)} de {describirBytes(TECHO_BYTES)} reservados en el teléfono.
+      </Text>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: T.space['2'] }}>
+        {cola.fotos.map((f) => (
+          <MiniaturaEnEspera key={f.id} foto={f} />
+        ))}
+      </ScrollView>
+      {cola.aviso ? (
+        <Text style={{ fontSize: T.type.caption, color: T.warning, marginTop: T.space['2'] }}>{cola.aviso}</Text>
+      ) : null}
+      {rechazadas.map((f) => (
+        <FotoRechazada key={f.id} foto={f} />
+      ))}
+      {cola.pendientes > 0 && (
+        <View style={{ marginTop: T.space['2.5'] }}>
+          <Button
+            label={cola.subiendo ? 'Subiendo…' : 'Subir fotos ahora'}
+            onPress={() => cola.drenar()}
+            disabled={cola.subiendo || sync.offlineSim}
+          />
+        </View>
+      )}
+    </Card>
+  );
+}
+
 export default function SyncScreen() {
   const T = useTheme();
   const styles = useStyles(makeStyles);
@@ -248,6 +303,8 @@ export default function SyncScreen() {
             </View>
           )}
         </Card>
+
+        <FotosEnCola />
 
         <Card>
           <Text style={styles.cardTitle}>Conflictos en revisión {conflicts ? `(${conflicts.length})` : ''}</Text>

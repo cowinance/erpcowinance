@@ -4,6 +4,7 @@ import { SyncProvider, useSync } from '@/sync/SyncContext';
 import { AccountProvider } from '@/account/AccountContext';
 import { LoginScreen } from '@/components/LoginScreen';
 import { PushBridge } from '@/push/PushBridge';
+import { ColaDeFotosProvider } from '@/media/ColaDeFotosContext';
 import { ErrorBoundary } from '@/errors/ErrorBoundary';
 import { useTheme } from '@/useTheme';
 
@@ -40,7 +41,14 @@ export default function RootLayout() {
           */}
           <StatusBar style="auto" />
           <PushBridge />
-          <Gate />
+          {/*
+            Adentro del motor porque necesita su fetch autenticado y su almacenamiento, y por fuera
+            del Gate para que la cola se cargue del disco en el arranque —incluso sin señal— y no
+            se reinicie al navegar entre pantallas.
+          */}
+          <ColaDeFotosProvider>
+            <Gate />
+          </ColaDeFotosProvider>
         </AccountProvider>
       </SyncProvider>
     </ErrorBoundary>

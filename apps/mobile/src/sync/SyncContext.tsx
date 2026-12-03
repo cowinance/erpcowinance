@@ -565,6 +565,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       lastSyncAt: metaVisible?.lastSyncAt,
       lastSyncResult,
       storageEngine: almacen.engine,
+      almacenDeFotos: almacen,
       falloDePersistencia,
       pendingCount,
       quarantinedCount,
