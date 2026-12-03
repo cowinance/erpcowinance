@@ -12,16 +12,19 @@
  * store — el servidor sigue siendo la autoridad (idempotencia + conflicto definitivo).
  */
 import { useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSync, AnimalRow } from '@/sync/SyncContext';
 import { AnimalPickerLocal } from '@/components/AnimalPickerLocal';
-import { Button } from '@/components/ui';
-import { T } from '@/theme';
+import { FormScroll, Button } from '@/components/ui';
+import { useStyles, useTheme, type Theme } from '@/useTheme';
+import * as haptics from '@/lib/haptics';
 
 export default function MortalidadCapture() {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
   const sync = useSync();
   const [animal, setAnimal] = useState<AnimalRow | null>(null);
   const [notes, setNotes] = useState('');
@@ -62,6 +65,7 @@ export default function MortalidadCapture() {
   // Solo se emite tras confirmar. Event-only: sin put optimista ni cambio del store.
   function emit(a: AnimalRow) {
     sync.captureMortality(a.id, notes.trim() || undefined);
+    haptics.ok();
     setDoneIds((s) => {
       const next = new Set(s);
       next.add(a.id);
@@ -75,9 +79,9 @@ export default function MortalidadCapture() {
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: T.canvas }}>
-      <ScrollView contentContainerStyle={{ padding: T.space['4'], gap: 14 }}>
+      <FormScroll contentContainerStyle={{ padding: T.space['4'], gap: 14 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-          <Pressable onPress={() => router.back()} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}>
+          <Pressable accessibilityRole="button" onPress={() => router.back()} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}>
             <Ionicons name="chevron-back" size={18} color={T.ink2} />
             <Text style={{ fontSize: T.type.body, color: T.ink2 }}>Volver</Text>
           </Pressable>
@@ -101,7 +105,7 @@ export default function MortalidadCapture() {
             placeholder="Opcional — ej. timpanismo, rayo…"
             placeholderTextColor={T.ink3}
             multiline
-            style={[styles.input, { height: 88, paddingTop: T.space['2.5'], textAlignVertical: 'top' }]}
+            style={[styles.input, { minHeight: 88, paddingTop: T.space['2.5'], textAlignVertical: 'top' }]}
           />
         </View>
 
@@ -116,15 +120,17 @@ export default function MortalidadCapture() {
         <Text style={{ fontSize: T.type.caption, color: T.ink3, textAlign: 'center' }}>
           Se guarda local y se sube al sincronizar. El animal queda «muerto» recién después de sincronizar.
         </Text>
-      </ScrollView>
+      </FormScroll>
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (T: Theme) =>
+  StyleSheet.create({
   label: { fontSize: T.type.label, fontWeight: '600', color: T.ink2, marginBottom: T.space['1.5'] },
   input: {
-    height: 44,
+    minHeight: T.control.base,
+    paddingVertical: T.control.padY,
     borderWidth: 1,
     borderColor: T.borderStrong,
     borderRadius: T.radiusSm,

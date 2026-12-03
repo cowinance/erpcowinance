@@ -398,11 +398,130 @@ software esté completo.
 
 1. **Onboarding real**: hoy un tenant nuevo arranca vacío. Importador guiado + datos de ejemplo
    opcionales + primeros pasos por rol.
+
+   **O-1 · La finca nueva arranca operable — HECHO (26 jul 2026).** Registrar un tenant y recorrer
+   la app mostró que «vacío» era peor de lo que decía esta línea: el productor *podía* cargar un
+   animal —los catálogos de especies, razas y categorías son globales— pero **Finanzas estaba
+   muerto**. La primera venta que intentara asentarse chocaba contra «La cuenta del rol
+   'receivable' no existe» y, salvado eso, contra «No hay un período fiscal abierto». Dos paredes
+   que le piden saber contabilidad a quien compró un sistema para ganado.
+
+   El alta ahora crea, en la MISMA transacción del registro: el plan de cuentas base, el mapa
+   rol→cuenta que consume `PostingService`, 24 períodos mensuales (el año en curso **y el
+   siguiente**, para que el 1 de enero no corte toda la contabilidad de golpe) y un depósito.
+
+   El criterio de «mínimo» no es estético: las cuentas salen de los 10 roles que el propio
+   `PostingService` declara necesitar, y un test del dominio verifica el ida y vuelta —ningún rol
+   sin cuenta, ninguna cuenta de rol que no sea imputable—. Si mañana se agrega un rol y nadie toca
+   el plan, falla la suite en vez de fallar la primera venta de un cliente. Los roles, que estaban
+   duplicados entre el servicio y el plan, ahora viven en un solo lugar.
+
+   Verificado registrando un tenant contra la app: 40 cuentas (24 imputables, 16 títulos), 24
+   períodos abiertos, un depósito, y una venta que se asienta en el mayor de punta a punta.
+
+   **O-2 · Primeros pasos derivados del estado real — HECHO (27 jul 2026).** El Inicio ya tenía una
+   guía de tres pasos para el hato vacío, pero era **una foto, no un estado**: los pasos no se
+   tildaban nunca y el panel entero desaparecía al cargar el primer animal — justo cuando el
+   productor todavía no tiene lotes, ni un pesaje, ni una sanidad, y la app no puede decirle nada
+   útil porque no hay de dónde. La guía se iba en el peor momento: cuando empezaba a hacer falta.
+
+   Ahora son cuatro pasos que se tildan solos, derivados de la finca: **cargá tu hato → agrupá en
+   lotes → registrá un pesaje → anotá una sanidad**. No hay tabla de «progreso de onboarding» que
+   alguien tenga que acordarse de actualizar; si el productor borra su único animal, el paso vuelve
+   a faltar. El panel se apaga solo al llegar a 4 de 4 y no vuelve.
+
+   Dos formas según cuánto falte: con el hato vacío la tarjeta ES la pantalla (no hay KPIs que
+   mostrar y fingirlos sería peor); con algo cargado queda arriba del panel sin robarle la pantalla
+   al trabajo del día. Cada paso dice **qué desbloquea**, no solo qué hacer, y trae su enlace — el
+   primero ofrece además importar la planilla, que es la vía rápida ahora que el importador anda.
+
+   **Por qué cuatro y no diez:** un checklist que no se termina nunca es ruido, y ruido en la
+   pantalla que más se abre. Los cuatro los hace cualquier explotación ganadera en sus primeras
+   semanas. Potreros, equipo o genética son reales pero NO universales: pedirlos dejaría el panel
+   encendido para siempre en una finca que legítimamente no los usa. El test fija esa lista.
+
+   Se pregunta con `EXISTS` y no con `count(*)`: la pregunta es «¿hay al menos uno?». Con `count`
+   una finca de miles de animales pagaría el recorrido entero de cuatro tablas en cada carga del
+   Inicio — la lección de los dos cuadráticos del barrido de volumen, aplicada antes de que duela.
+
+   Verificado contra la app: 0/4 → 1/4 → 2/4 → 3/4 → 4/4 cargando los datos de verdad, y las dos
+   formas del panel en pantalla.
+
+   **O-4 · Importador guiado — HECHO (27 jul 2026).** El asistente de 5 pasos ya estaba completo y
+   funcionando; lo que faltaba no era mecánica sino GUÍA. El paso «Subir» explicaba el formato del
+   ARCHIVO —UTF-8, comas, 5 MB, encabezados en la primera fila— y ni una palabra sobre su
+   CONTENIDO. Un productor con su planilla de siempre no tenía forma de saber que hacen falta
+   caravana, sexo y categoría; que la caravana también puede titularse `arete`, `chapeta` o
+   `crotal`; que `H` vale por hembra; ni qué categorías existen. La única manera de averiguarlo era
+   subir el archivo y leer qué rebotaba — aprender a fuerza de errores algo que la app ya sabía.
+
+   Ahora, antes de pedir el archivo: **qué columnas hacen falta**, con qué nombres se pueden
+   titular y qué valores aceptan, más una **planilla de ejemplo para descargar**.
+
+   **Todo sale de donde se valida de verdad** — el sexo del dominio (`acceptedSexInputs`), los
+   orígenes de `AnimalWriteService`, las categorías de la base. Nada de listas copiadas en la
+   pantalla: una ayuda con su propia copia de las reglas termina prometiendo algo que el importador
+   ya no acepta, y no hay peor error que el que produce la propia guía. Cuatro tests fijan eso: todo
+   valor anunciado tiene que pasar la validación real.
+
+   **Lo que encontró la verificación.** La primera plantilla armaba cada columna por su lado y salía
+   `A-101, f, novillo` — hembra con categoría de macho castrado, una combinación que el propio
+   importador rechaza. Las filas ahora las arma el servidor, que es donde vive la coherencia (cada
+   categoría tiene su sexo), y la categoría se elige por EDAD: la primera versión decía «ternera,
+   nacida en 2022», un animal de cuatro años llamado ternera. Las columnas opcionales van vacías a
+   propósito: una plantilla con un lote o una raza puestos por nosotros los crea el día que alguien
+   la sube tal cual, que es lo que hace medio mundo con una plantilla de ejemplo.
+
+   El CSV lo serializa la web con el `toCsv` de la casa (anti-inyección de fórmulas + BOM): el
+   backend devuelve datos, no un archivo. Escribir el escapado de CSV una segunda vez serían dos
+   cosas que pueden diferir.
+
+   Verificado bajando la plantilla e importándola tal cual: 3 válidas, 3 creadas, 0 errores.
+
+   **O-3 · Datos de ejemplo opcionales — HECHO (27 jul 2026). Con esto el punto 1 queda CERRADO.**
+   Una finca recién creada está vacía, y una app vacía no muestra para qué sirve: todos los KPIs en
+   cero, ninguna agenda, ningún gráfico. El productor tenía que cargar su hato entero antes de poder
+   juzgar si esto le convenía. Ahora puede cargar un hato de muestra (9 animales, 2 lotes, dos
+   pesajes por animal para que haya GDP) y mirar primero.
+
+   **Lo delicado no es crearlo, es sacarlo.** Un animal inventado que sobrevive al borrado entra en
+   el conteo del hato, en los KPIs, en los reportes y en la contabilidad — y se descubre tarde,
+   cuando ya hay meses de datos reales encima. Por eso:
+
+   - se **anota** lo que se crea (`onboarding_sample_rows`, migración 0028) y se borra exactamente
+     eso. El borrado NO adivina por nombre, ni por fecha, ni por prefijo de caravana: si no está
+     anotado, no se toca. La garantía es estructural, no heurística — y hay un test que crea un
+     animal del productor llamado `EJ-999` y verifica que sobrevive;
+   - se crea con los servicios **reales** (`HerdService`, `LotsService`), no con SQL a mano: el
+     ejemplo es un hato de verdad, que es lo que el productor está mirando para decidir;
+   - un lote de ejemplo con un animal del productor adentro **se conserva** — es preferible
+     devolverle un lote de más que dejarle un animal sin grupo;
+   - el aviso mientras están cargados es permanente y dice cuántos son: lo peor que puede pasar es
+     que el productor se olvide de que están y empiece a trabajar encima.
+
+   El test central compara la finca antes y después: animales, lotes, pesajes, eventos e
+   identificadores tienen que volver al número exacto que tenían.
+
+   **Bug encontrado y arreglado de paso:** `db.defaultFarm()` se llamaba DENTRO de la transacción de
+   `persistNewAnimal` con la caché fría → consulta suelta con la tx abierta → deadlock de la
+   conexión única de PGlite. Estaba "resuelto" con una línea de precalentamiento y un comentario en
+   UN test; cualquier código que creara un animal como primera operación tras arrancar se colgaba.
+   Ahora `defaultFarm(q)` acepta el handle, igual que `timeZone(q)`. Se quitó el precalentamiento y
+   ese test sigue pasando.
+
+   Limitación deliberada: el borrado es un `deleted_at` sin op de sincronización, igual que el resto
+   de los borrados de la app. Un teléfono ya sincronizado seguiría mostrando el ejemplo hasta
+   resincronizar de cero; se acepta porque los datos de ejemplo son de la primera sesión en la web.
 2. **Verificar los planes de facturación end-to-end** con un proveedor de pagos.
 3. **Beta con un socio de diseño** (`docs/product/design-partner-strategy.md`) sobre datos reales:
    es lo único que revela si el modelo de datos aguanta una finca de verdad.
-4. **Medir performance con volumen real** — 10.000 animales, 5 años de eventos. El perfilado previo
-   (Fase 3 de la auditoría anterior) se hizo sobre el dataset demo de 57 animales.
+4. ~~**Medir performance con volumen real**~~ — **HECHO (25-26 jul 2026)**, método y resultados en
+   `docs/ops/medir-volumen.md`. Encontró dos cuadráticos (`v_weighings` consultada desde
+   subconsultas correlacionadas: Inicio 7.156 → 147 ms, lotes 5.129 → 60 ms), una subconsulta sin
+   índice (migración `0026`) y, en el importador, un defecto que el tamaño del archivo no podía
+   encontrar: media planilla rechazada por escribir `H` de hembra. Se midió con 3.065 animales, no
+   con 10.000 — el objetivo era encontrar la CURVA, y las tres superficies dieron lineales o
+   sublineales.
 
 ---
 

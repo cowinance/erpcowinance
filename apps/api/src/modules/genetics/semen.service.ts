@@ -1,6 +1,8 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { DbService, Q } from '../../db/db.service';
+import { SHARED_CATALOG_TABLES } from '../../db/rls';
 import { StrawsService } from './straws.service';
+import { batchUsability, motilityVerdict } from '@cowinance/domain';
 
 const ADJUST_REASONS = ['acquisition', 'insemination', 'adjustment', 'loss'];
 
@@ -24,27 +26,117 @@ export class SemenService {
     const [filas, saldos] = await Promise.all([
       this.db.query<any>(
         `SELECT sb.id, sb.batch_code, sb.sire_id, a_tag.value AS sire_tag, sb.sire_name_external, sb.breed_id,
-                sb.supplier_id, sb.tank_id, sb.canister AS legacy_location, sb.acquired_date, sb.unit_cost::float AS unit_cost
+                sb.supplier_id, sb.tank_id, sb.canister AS legacy_location, sb.acquired_date, sb.unit_cost::float AS unit_cost,
+                sb.expiry_date::text AS expiry_date,
+                qc.checked_at::text AS last_check_at, qc.post_thaw_motility_pct::float AS last_motility_pct
          FROM semen_batches sb
          LEFT JOIN LATERAL (SELECT value FROM animal_identifiers x WHERE x.animal_id = sb.sire_id AND x.type='visual' AND x.deleted_at IS NULL ORDER BY x.created_at DESC LIMIT 1) a_tag ON true
+         -- La ÚLTIMA prueba de cada partida: es la que decide si se puede usar hoy.
+         LEFT JOIN LATERAL (
+           SELECT checked_at, post_thaw_motility_pct FROM semen_quality_checks q
+            WHERE q.semen_batch_id = sb.id AND q.tenant_id = sb.tenant_id AND q.deleted_at IS NULL
+            -- created_at como desempate: con dos pruebas del MISMO día, ordenar solo por fecha
+            -- deja «la última» a criterio del motor. Y el caso que eso rompe es el peligroso: una
+            -- prueba de 8% tapada por una de 62% de la misma jornada, con la partida diciendo «ok».
+            ORDER BY q.checked_at DESC, q.created_at DESC LIMIT 1) qc ON true
          WHERE sb.tenant_id=$1 AND sb.deleted_at IS NULL ORDER BY sb.batch_code`,
         [this.db.tenant],
       ),
       this.straws.countsByOwner('semen_batch_id'),
     ]);
-    return filas.map((f) => ({ ...f, ...this.saldo(saldos.get(f.id)) }));
+    const hoy = await this.db.today();
+    return filas.map((f) => ({ ...f, ...this.saldo(saldos.get(f.id)), ...this.estado(f, hoy) }));
+  }
+
+  /**
+   * Si la partida se puede usar hoy, según el permiso y la última prueba.
+   *
+   * La REGLA vive en el dominio (`batchUsability`): acá solo se le pasan los datos. Va en el listado
+   * y no en un endpoint aparte porque el momento de decidir es cuando se elige la partida —en la
+   * manga, con el animal encerrado—, y una segunda consulta ahí es tiempo perdido.
+   */
+  private estado(f: { expiry_date?: string | null; last_check_at?: string | null; last_motility_pct?: number | null }, hoy: string) {
+    const u = batchUsability({
+      today: hoy,
+      expiryDate: f.expiry_date ?? null,
+      lastCheck: f.last_check_at != null && f.last_motility_pct != null
+        ? { checkedAt: f.last_check_at, motilityPct: f.last_motility_pct }
+        : null,
+    });
+    return { usability: u };
+  }
+
+  /**
+   * Registra una prueba de calidad. CONSUME una pajuela: para mirarla hay que descongelarla.
+   *
+   * Descontarla no es un detalle contable — si no se descontara, el saldo diría que hay una pajuela
+   * más de las que hay, y el productor planificaría una inseminación que no puede hacer.
+   */
+  async recordQualityCheck(batchId: string, body: { motility_pct?: unknown; checked_at?: string; notes?: string }) {
+    const pct = Number(body?.motility_pct);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100)
+      throw new BadRequestException({ code: 'genetics.invalid_motility', title: 'La motilidad tiene que ser un porcentaje entre 0 y 100' });
+
+    await this.get(batchId); // 404 si la partida no existe o es de otro tenant
+    const checkedAt = body?.checked_at ? String(body.checked_at).slice(0, 10) : await this.db.today();
+
+    // La pajuela de la prueba se consume ANTES de dejar el registro: si no hay saldo, no queda una
+    // prueba que dice haber descongelado algo que no existía.
+    const consumidas = await this.consumeStraw(batchId, 'quality_check');
+
+    // El VEREDICTO no se guarda: se deriva de la motilidad, que es el dato medido. Guardarlo al
+    // lado del número del que sale crea dos fuentes, y el día que el umbral se haga configurable
+    // —está previsto— el historial mostraría veredictos calculados con el umbral viejo mientras la
+    // partida usa el nuevo. Misma prueba, dos respuestas, ninguna creíble.
+    const row = await this.db.one<any>(
+      `INSERT INTO semen_quality_checks (tenant_id, semen_batch_id, checked_at, post_thaw_motility_pct, straws_used, notes, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, checked_at::text, post_thaw_motility_pct::float AS post_thaw_motility_pct`,
+      [this.db.tenant, batchId, checkedAt, pct, consumidas.length, body?.notes ?? null, this.db.user],
+    );
+    return { ...row, verdict: motilityVerdict(pct), straws_used: consumidas.length };
+  }
+
+  /**
+   * El historial de pruebas de una partida: si la motilidad viene bajando, la partida se está yendo.
+   *
+   * El veredicto se calcula al leer, con el umbral vigente. Así, si mañana se ajusta el umbral, TODO
+   * el historial se relee con el criterio nuevo en vez de mostrar una mezcla de épocas.
+   */
+  async qualityChecks(batchId: string) {
+    const filas = await this.db.query<{ post_thaw_motility_pct: number }>(
+      `SELECT id, checked_at::text AS checked_at, post_thaw_motility_pct::float AS post_thaw_motility_pct,
+              straws_used, notes
+         FROM semen_quality_checks
+        WHERE semen_batch_id=$1 AND tenant_id=$2 AND deleted_at IS NULL
+        ORDER BY checked_at DESC`,
+      [batchId, this.db.tenant],
+    );
+    return filas.map((f) => ({ ...f, verdict: motilityVerdict(f.post_thaw_motility_pct) }));
   }
 
   async get(id: string) {
     const b = await this.db.one<any>(
-      `SELECT id, batch_code, sire_id, sire_name_external, breed_id, supplier_id, tank_id,
-              canister AS legacy_location, acquired_date, unit_cost::float AS unit_cost
-       FROM semen_batches WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
+      // El vencimiento y la última prueba van acá y no solo en el listado: la GUARDA del servicio
+      // consulta por id, y sin estos campos el estado salía siempre «ok» — una partida probada y
+      // descartada se inseminaba igual, que es justo lo que la prueba existe para impedir.
+      `SELECT sb.id, sb.batch_code, sb.sire_id, sb.sire_name_external, sb.breed_id, sb.supplier_id, sb.tank_id,
+              sb.canister AS legacy_location, sb.acquired_date, sb.unit_cost::float AS unit_cost,
+              sb.expiry_date::text AS expiry_date,
+              qc.checked_at::text AS last_check_at, qc.post_thaw_motility_pct::float AS last_motility_pct
+         FROM semen_batches sb
+         LEFT JOIN LATERAL (
+           SELECT checked_at, post_thaw_motility_pct FROM semen_quality_checks q
+            WHERE q.semen_batch_id = sb.id AND q.tenant_id = sb.tenant_id AND q.deleted_at IS NULL
+            -- created_at como desempate: con dos pruebas del MISMO día, ordenar solo por fecha
+            -- deja «la última» a criterio del motor. Y el caso que eso rompe es el peligroso: una
+            -- prueba de 8% tapada por una de 62% de la misma jornada, con la partida diciendo «ok».
+            ORDER BY q.checked_at DESC, q.created_at DESC LIMIT 1) qc ON true
+        WHERE sb.id=$1 AND sb.tenant_id=$2 AND sb.deleted_at IS NULL`,
       [id, this.db.tenant],
     );
     if (!b) throw new NotFoundException({ code: 'genetics.batch_not_found', title: 'Partida de semen no encontrada' });
     const saldos = await this.straws.countsByOwner('semen_batch_id');
-    return { ...b, ...this.saldo(saldos.get(id)) };
+    return { ...b, ...this.saldo(saldos.get(id)), ...this.estado(b, await this.db.today()) };
   }
 
   /**
@@ -74,10 +166,10 @@ export class SemenService {
     await this.requireRef('suppliers', body?.supplier_id, 'genetics.supplier_not_found', 'Proveedor no encontrado');
     await this.requireRef('storage_tanks', body?.tank_id, 'genetics.tank_not_found', 'Termo no encontrado');
     const row = await this.db.one<any>(
-      `INSERT INTO semen_batches (tenant_id, sire_id, sire_name_external, breed_id, supplier_id, batch_code, tank_id, canister, acquired_date, unit_cost, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-       RETURNING id, batch_code, sire_id, sire_name_external, breed_id, supplier_id, tank_id, canister AS legacy_location, acquired_date, unit_cost::float AS unit_cost`,
-      [this.db.tenant, body?.sire_id ?? null, body?.sire_name_external ?? null, body?.breed_id ?? null, body?.supplier_id ?? null, code, body?.tank_id ?? null, body?.canister ?? null, body?.acquired_date ?? null, body?.unit_cost ?? null, this.db.user],
+      `INSERT INTO semen_batches (tenant_id, sire_id, sire_name_external, breed_id, supplier_id, batch_code, tank_id, canister, acquired_date, unit_cost, expiry_date, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+       RETURNING id, batch_code, sire_id, sire_name_external, breed_id, supplier_id, tank_id, canister AS legacy_location, acquired_date, unit_cost::float AS unit_cost, expiry_date::text AS expiry_date`,
+      [this.db.tenant, body?.sire_id ?? null, body?.sire_name_external ?? null, body?.breed_id ?? null, body?.supplier_id ?? null, code, body?.tank_id ?? null, body?.canister ?? null, body?.acquired_date ?? null, body?.unit_cost ?? null, body?.expiry_date ?? null, this.db.user],
     );
     // Comprar una partida es comprar pajuelas: se dan de alta como unidades sin ubicar, porque la
     // caja llegó y todavía nadie abrió el termo para cargarlas.
@@ -105,7 +197,9 @@ export class SemenService {
       await this.requireRef('storage_tanks', body.tank_id, 'genetics.tank_not_found', 'Termo no encontrado');
       set('tank_id', body.tank_id ?? null);
     }
-    for (const f of ['sire_name_external', 'canister', 'acquired_date', 'unit_cost'] as const) {
+    // `expiry_date` en la lista: sin esto la columna existía y el dominio la evaluaba, pero NADA
+    // podía cargarla — la mitad de la función quedaba inalcanzable desde la app.
+    for (const f of ['sire_name_external', 'canister', 'acquired_date', 'unit_cost', 'expiry_date'] as const) {
       if (body?.[f] !== undefined) set(f, body[f] ?? null);
     }
     if (!sets.length) throw new BadRequestException({ code: 'genetics.no_changes', title: 'Nada para actualizar' });
@@ -171,10 +265,29 @@ export class SemenService {
     return { id, deleted: true };
   }
 
-  /** Valida que una referencia opcional exista y sea del tenant. */
+  /**
+   * Comprueba que una FK apunte a una fila que esta finca puede ver.
+   *
+   * `breeds` NO se puede validar con `tenant_id = $2` como el resto, y por eso el predicado sale de
+   * `SHARED_CATALOG_TABLES` en vez de estar escrito a mano: es un catálogo con BASE COMÚN, donde
+   * `tenant_id IS NULL` significa «de todas las fincas» (ver `db/rls.ts`). Con el filtro estricto,
+   * las 21 razas que siembra el arranque —o sea TODAS las que ofrece el desplegable de una finca
+   * nueva— devolvían 404 «Raza no encontrada» al crear una partida de semen. No lo cubría ningún
+   * test porque ninguno pasa `breed_id`. Los demás módulos que leen el catálogo (`herd`, `health`,
+   * `lab`) ya traían su `tenant_id IS NULL OR …`; éste quedó afuera.
+   *
+   * Tomarlo de la lista y no repetir la condición importa: el día que un catálogo entre o salga de
+   * esa lista, este validador acompaña el cambio en vez de quedar desfasado en silencio.
+   */
   private async requireRef(table: string, id: string | null | undefined, code: string, title: string) {
     if (!id) return;
-    const r = await this.db.one<{ id: string }>(`SELECT id FROM ${table} WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, [id, this.db.tenant]);
+    const alcance = SHARED_CATALOG_TABLES.includes(table)
+      ? '(tenant_id IS NULL OR tenant_id = $2)'
+      : 'tenant_id = $2';
+    const r = await this.db.one<{ id: string }>(
+      `SELECT id FROM ${table} WHERE id=$1 AND ${alcance} AND deleted_at IS NULL`,
+      [id, this.db.tenant],
+    );
     if (!r) throw new NotFoundException({ code, title });
   }
 }

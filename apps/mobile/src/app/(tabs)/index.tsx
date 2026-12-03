@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
@@ -8,7 +8,8 @@ import { useAccount } from '@/account/AccountContext';
 import { Button, Card, Kpi, SyncDot } from '@/components/ui';
 import { EmptyHerd } from '@/components/EmptyHerd';
 import { AgendaToday } from '@/components/AgendaToday';
-import { T } from '@/theme';
+import { useSyncRefresh } from '@/components/refresh';
+import { useStyles, useTheme, type Theme } from '@/useTheme';
 
 /**
  * Home móvil como estación OPERATIVA de campo (Home E4). Lo primero es «qué hacer ahora»:
@@ -19,30 +20,57 @@ import { T } from '@/theme';
  */
 interface PriorityItem { code: string; label: string; count: number; severity: string }
 
-const SEV_COLOR: Record<string, string> = { critical: T.danger, warning: T.warning, info: T.info };
+/**
+ * El color de cada severidad, como FUNCIÓN del tema.
+ *
+ * Era una tabla a nivel de módulo (`{ critical: T.danger, … }`), y eso se evalúa al importar el
+ * archivo: los colores quedaban grabados con la paleta clara y ningún hook podía cambiarlos. Es la
+ * misma trampa que las hojas de estilo, en versión chica y más fácil de pasar por alto —el
+ * typechecker la marcó solo porque `T` dejó de existir a nivel de módulo.
+ */
+const sevColor = (T: Theme, severity: string) =>
+  ({ critical: T.danger, warning: T.warning, info: T.info })[severity];
 // Destino en móvil por código (las condiciones de sanidad/repro se materializan como tareas).
 const ROUTE: Record<string, string> = { no_recent_weighing: '/(tabs)/animales' };
 const routeFor = (code: string) => ROUTE[code] ?? '/tareas';
 
 export default function Home() {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
   const sync = useSync();
   const account = useAccount();
   const firstName = account.name?.split(' ')[0];
   const [priority, setPriority] = useState<PriorityItem[]>([]);
 
   // Atención prioritaria (online, best-effort): compone /dashboard/home. Sin conexión → se oculta.
+  //
+  // Vive en un callback y no suelta adentro del efecto porque tirar hacia abajo también tiene que
+  // recomponerla: este bloque NO viaja en el sync —es un endpoint aparte— así que un sync a secas
+  // dejaría el resto de la pantalla al día y la atención prioritaria vieja.
+  // Se desestructura para que las dependencias sean los valores que se usan y no el objeto de
+  // contexto entero: el objeto `sync` cambia de identidad en cada aviso del motor, y depender de
+  // él haría que esta pantalla volviera a pedir /dashboard/home tras cada sincronización.
+  const { status: estadoSync, authFetch } = sync;
+  const cargarPrioridad = useCallback(async () => {
+    if (estadoSync !== 'ready') return;
+    try {
+      const r = await authFetch('/dashboard/home');
+      if (!r.ok) return;
+      const d = await r.json();
+      if (Array.isArray(d?.priority)) setPriority(d.priority);
+    } catch {
+      /* sin conexión: se conserva lo último que se pudo componer */
+    }
+  }, [estadoSync, authFetch]);
+
   useEffect(() => {
-    if (sync.status !== 'ready') return;
-    let alive = true;
-    sync
-      .authFetch('/dashboard/home')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (alive && Array.isArray(d?.priority)) setPriority(d.priority); })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [sync.status]);
+    // Carga asíncrona: el `setState` ocurre DESPUÉS del primer `await`, no mientras corre el
+    // efecto. La regla no puede ver a través del await y lo reporta igual.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    cargarPrioridad();
+  }, [cargarPrioridad]);
+
+  const refreshControl = useSyncRefresh(cargarPrioridad);
 
   if (sync.status === 'boot') {
     return (
@@ -76,7 +104,7 @@ export default function Home() {
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: T.canvas }}>
-      <ScrollView contentContainerStyle={{ padding: T.space['4'], gap: T.space['3'] }}>
+      <ScrollView refreshControl={refreshControl} contentContainerStyle={{ padding: T.space['4'], gap: T.space['3'] }}>
         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end' }}>
           <View>
             <Text style={styles.h1}>{firstName ? `${greeting}, ${firstName}` : greeting}</Text>
@@ -93,16 +121,56 @@ export default function Home() {
           </View>
         )}
 
+        {/*
+          El disco del teléfono no está aceptando escrituras — casi siempre, memoria llena. Va
+          ARRIBA de todo y en rojo porque invalida la promesa de la app: lo capturado se ve en la
+          pantalla pero puede no estar guardado. Mientras la app siga abierta se puede sincronizar
+          y queda a salvo; si se cierra antes, se pierde. No hay nada que la app pueda hacer sola.
+        */}
+        {sync.falloDePersistencia && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityHint="Abre el detalle del problema de guardado"
+            onPress={() => router.push('/sincronizacion')}
+            style={styles.storageBanner}
+          >
+            <Text style={{ color: '#fff', fontSize: T.type.body, fontWeight: '700' }}>
+              No se está pudiendo guardar en el teléfono
+            </Text>
+            <Text style={{ color: '#fff', fontSize: T.type.label, marginTop: T.space['1'] }}>
+              {sync.falloDePersistencia.fallos}{' '}
+              {sync.falloDePersistencia.fallos === 1 ? 'escritura falló' : 'escrituras fallaron'}. Sincronizá ahora:
+              lo de esta sesión puede perderse al cerrar la app.
+            </Text>
+            {/*
+              El motivo técnico va ACÁ y no solo en la pantalla de Sincronización.
+              Decía «suele ser falta de espacio», que es la causa habitual pero no la única, y
+              afirmarlo mandó a buscar el problema donde no estaba: el contador subía con cada
+              recarga, que no es lo que hace un disco lleno. Un diagnóstico probable presentado
+              como cierto cuesta más que no dar ninguno.
+            */}
+            <Text
+              style={{ color: '#fff', opacity: 0.85, fontSize: T.type.label, marginTop: T.space['1'], fontFamily: 'monospace' }}
+            >
+              {sync.falloDePersistencia.detalle}
+            </Text>
+            <Text style={{ color: '#fff', opacity: 0.85, fontSize: T.type.label, marginTop: T.space['1'] }}>
+              Tocá acá para ver el detalle.
+            </Text>
+          </Pressable>
+        )}
+
         {/* Atención prioritaria — compacta, arriba de todo (online) */}
         {priority.length > 0 && (
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: T.space['2'] }}>
             {priority.slice(0, 6).map((p) => (
               <Pressable
+                accessibilityRole="button"
                 key={p.code}
                 onPress={() => router.push(routeFor(p.code) as any)}
-                style={[styles.priChip, { borderLeftColor: SEV_COLOR[p.severity] ?? T.info }]}
+                style={[styles.priChip, { borderLeftColor: sevColor(T, p.severity) ?? T.info }]}
               >
-                <Text style={[styles.priCount, { color: SEV_COLOR[p.severity] ?? T.ink }]}>{p.count}</Text>
+                <Text style={[styles.priCount, { color: sevColor(T, p.severity) ?? T.ink }]}>{p.count}</Text>
                 <Text style={styles.priLabel}>{p.label}</Text>
               </Pressable>
             ))}
@@ -118,7 +186,7 @@ export default function Home() {
             <EmptyHerd />
           </Card>
         ) : (
-          <Pressable onPress={() => router.push('/manga')} style={styles.mangaBtn}>
+          <Pressable accessibilityRole="button" onPress={() => router.push('/manga')} style={styles.mangaBtn}>
             <Ionicons name="scan-outline" size={26} color="#fff" />
             <View>
               <Text style={styles.mangaTitle}>Modo manga</Text>
@@ -129,12 +197,12 @@ export default function Home() {
 
         {/* Tareas + Sincronizar — accesos grandes */}
         <View style={{ flexDirection: 'row', gap: T.space['3'] }}>
-          <Pressable onPress={() => router.push('/tareas')} style={styles.actionCard}>
+          <Pressable accessibilityRole="button" onPress={() => router.push('/tareas')} style={styles.actionCard}>
             <Ionicons name="checkbox-outline" size={22} color={T.brand700} />
             <Text style={styles.actionTitle}>Tareas</Text>
             <Text style={styles.actionSub}>{pendingTasks === 0 ? 'sin pendientes' : `${pendingTasks} pendiente${pendingTasks === 1 ? '' : 's'}`}</Text>
           </Pressable>
-          <Pressable onPress={doSync} disabled={sync.syncing} style={[styles.actionCard, sync.syncing && { opacity: 0.6 }]}>
+          <Pressable accessibilityRole="button" onPress={doSync} disabled={sync.syncing} style={[styles.actionCard, sync.syncing && { opacity: 0.6 }]}>
             <Ionicons name="sync-outline" size={22} color={T.brand700} />
             <Text style={styles.actionTitle}>{sync.syncing ? 'Sincronizando…' : 'Sincronizar'}</Text>
             <Text style={styles.actionSub}>{sync.pendingCount ? `${sync.pendingCount} por subir` : 'todo al día'}</Text>
@@ -162,10 +230,12 @@ export default function Home() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (T: Theme) =>
+  StyleSheet.create({
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: T.canvas },
   h1: { fontSize: T.type.title, fontWeight: '700', color: T.ink },
   offlineBanner: { backgroundColor: T.warning, borderRadius: T.radiusSm, paddingVertical: T.space['2'], paddingHorizontal: T.space['3'] },
+  storageBanner: { backgroundColor: T.danger, borderRadius: T.radiusSm, paddingVertical: T.space['2'], paddingHorizontal: T.space['3'] },
   priChip: {
     flexGrow: 1,
     minWidth: '30%',

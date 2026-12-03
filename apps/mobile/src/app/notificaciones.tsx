@@ -16,7 +16,8 @@ import { useSync, type CachedNotification } from '@/sync/SyncContext';
 import { notificationHref } from '@/sync/notification-nav';
 import { relativeTime } from '@/lib/relative-time';
 import { Button, Card } from '@/components/ui';
-import { T } from '@/theme';
+import { useSyncRefresh } from '@/components/refresh';
+import { useStyles, useTheme, type Theme } from '@/useTheme';
 
 function icon(relatedType: string | null): keyof typeof Ionicons.glyphMap {
   if (relatedType === 'animal') return 'paw-outline';
@@ -37,10 +38,16 @@ function absoluteDate(iso: string): string {
 }
 
 export default function Notificaciones() {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
   const sync = useSync();
   const refresh = sync.refreshNotifications;
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // El gesto hace un sync COMPLETO, no solo releer el feed: `syncNow` ya llama adentro a
+  // `refreshNotifications`, y de paso sube lo que quedó en cola. El `refreshing` de acá sigue
+  // siendo el del refresco al enfocar, que es el que escribe «actualizando…» en el encabezado.
+  const refreshControl = useSyncRefresh();
 
   // Refresh best-effort al enfocar, con callback estable (evita refrescos por cada render).
   useFocusEffect(
@@ -73,15 +80,35 @@ export default function Notificaciones() {
   };
 
   const header = (right?: string) => (
-    <View style={styles.headerRow}>
-      <Text style={styles.h1}>Notificaciones</Text>
-      {right ? <Text style={styles.muted}>{right}</Text> : null}
-    </View>
+    <>
+      {/*
+        «Volver» visible, igual que Sincronización, Tareas y las pantallas de captura.
+        Esta era la única sin salida a la vista: se cerraba deslizando desde el borde, que es un
+        gesto que hay que conocer de antemano y que además no existe en todos los teléfonos —en
+        Android depende del fabricante y de si el usuario usa botones o gestos. Un callejón sin
+        salida aparente en una app de campo es peor que feo: quien no conoce el gesto cierra la
+        app entera, y si había algo capturado sin subir, la siguiente vez arranca con miedo.
+      */}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Volver"
+        onPress={() => router.back()}
+        hitSlop={8}
+        style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}
+      >
+        <Ionicons name="chevron-back" size={18} color={T.ink2} />
+        <Text style={{ fontSize: T.type.body, color: T.ink2 }}>Volver</Text>
+      </Pressable>
+      <View style={styles.headerRow}>
+        <Text style={styles.h1}>Notificaciones</Text>
+        {right ? <Text style={styles.muted}>{right}</Text> : null}
+      </View>
+    </>
   );
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: T.canvas }}>
-      <ScrollView contentContainerStyle={{ padding: T.space['4'], gap: T.space['3'] }}>
+      <ScrollView refreshControl={refreshControl} contentContainerStyle={{ padding: T.space['4'], gap: T.space['3'] }}>
         {header(at ? (refreshing ? 'actualizando…' : `actualizado ${relativeTime(at)}`) : undefined)}
 
         {items.length === 0 ? (
@@ -149,7 +176,8 @@ export default function Notificaciones() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (T: Theme) =>
+  StyleSheet.create({
   headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end' },
   h1: { fontSize: T.type.title, fontWeight: '700', color: T.ink },
   muted: { fontSize: T.type.label, color: T.ink3 },

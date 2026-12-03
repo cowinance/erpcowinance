@@ -1,8 +1,12 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, HttpException, Injectable, NotFoundException } from '@nestjs/common';
 import type { Changeset, Op } from '@cowinance/sync-core';
 import { DbService } from '../../db/db.service';
+import { requestContext } from '../../common/request-context';
 import { SyncHandlerRegistry } from './registry/sync-handler.registry';
 import { BillingService } from '../billing/billing.service';
+import { actorPuede } from '../../common/permissions/actor-puede';
+import { capacidadesDe } from '../../common/permissions/matrix';
+import { CAPACIDAD_DE_ESCRITURA, CAPACIDAD_DE_LECTURA, SIN_FILTRAR_AL_ENVIAR, type SyncTable } from './contracts/sync-table';
 
 /**
  * Resultado remoto de una fila de pull (contrato con el cliente). Un changeset de
@@ -18,6 +22,20 @@ export interface PulledChangesetDto {
   id: string;
   schema_version: number;
   ops: Op[];
+}
+
+/**
+ * Changeset que el servidor NO aplicó, con el motivo (contrato con el cliente).
+ *
+ * `seq` alcanza como identidad: es monotónico y único por dispositivo, y es con eso que el cliente
+ * lo saca de su cola y lo pone en cuarentena. El `code` es ESTABLE — la pantalla de Sincronización
+ * decide con el código que llega, no parseando el texto.
+ */
+export interface RejectedChangesetDto {
+  seq: number;
+  code: string;
+  title: string;
+  detail?: string;
 }
 
 /** Fila cruda de sync_changesets tal como la lee el pull. */
@@ -83,42 +101,58 @@ export class SyncService {
     return { id: deviceId, push_token_registered: true };
   }
 
-  async push(body: { device_id: string; changesets: Changeset[] }) {
+  /**
+   * Recibe la cola de un dispositivo. Lo que no se puede aplicar se APARTA con su motivo; el resto
+   * sube.
+   *
+   * Antes, un solo changeset inaceptable tumbaba el push COMPLETO. El cliente hacía lo correcto
+   * —no borrar su cola— y reintentaba el mismo lote cada 60 segundos para siempre: la cola no
+   * volvía a drenar nunca, ni la parte sana. La escena real (hallazgo O-3): al operario le bajan
+   * el rol mientras está en el potrero, ya había cargado un servicio reproductivo y después 40
+   * pesadas, y al volver la señal el 403 se llevaba también las 40 pesadas que sí podía cargar.
+   * La única salida era `resetLocal`, que borra la base local entera, incluido lo que no se subió.
+   *
+   * Lo que NO cambió: la unidad es el changeset, entero o nada. Aceptar parte de uno dejaría al
+   * dispositivo creyendo que subió todo, y eso es peor que no subir.
+   */
+  async push(body: { device_id: string; changesets: Changeset[]; supports_quarantine?: boolean }) {
     const device = await this.assertDevice(body?.device_id);
     if (!Array.isArray(body.changesets) || !body.changesets.length)
       throw new BadRequestException({ code: 'sync.empty_push', title: 'changesets vacío' });
+
+    const { aplicables, rechazados } = this.clasificarChangesets(body.changesets);
+
+    /**
+     * Un cliente que NO declara cuarentena recibe el rechazo del push completo, igual que antes.
+     *
+     * No es cortesía con las versiones viejas: es la diferencia entre avisar y perder datos. El
+     * cliente saca de su cola lo que el servidor contestó con 2xx, así que un 200 con la lista de
+     * rechazados le haría borrar en silencio justo el changeset que hay que conservar. Mientras el
+     * APK se reparta a mano no hay forma de saber qué versión hay en el campo, así que la
+     * compatibilidad la DECLARA el cliente; el servidor no la supone.
+     */
+    if (rechazados.length && !body.supports_quarantine) throw this.excepcionDeRechazo(rechazados[0]);
 
     let accepted = 0;
     let deduped = 0;
     const conflicts: { type: string; entity_id: string; detail: string }[] = [];
 
-    for (const cs of [...body.changesets].sort((a, b) => a.seq - b.seq)) {
-      // Atómico: el changeset se registra y aplica completo, o nada (reintenta el cliente).
-      // db.tx() serializa la conexión y hace rollback si algo lanza.
-      const result = await this.db.tx(async (q) => {
-        const inserted = await q.one<{ id: string }>(
-          `INSERT INTO sync_changesets (tenant_id, sync_device_id, seq, hlc, operations, status, received_at, applied_at)
-           VALUES ($1,$2,$3,$4,$5,'applied',now(),now())
-           ON CONFLICT (sync_device_id, seq) DO NOTHING RETURNING id`,
-          [this.db.tenant, device.id, cs.seq, cs.hlc, JSON.stringify({ client_id: cs.id, schema_version: cs.schemaVersion, ops: cs.ops })],
-        );
-        if (!inserted) return { deduped: true as const, conflicts: [] };
-
-        const csConflicts: { type: string; entity_id: string; detail: string }[] = [];
-        for (const op of cs.ops ?? []) {
-          // Cada tabla la aplica el SyncHandler de su módulo dueño (ADR-0008);
-          // sync.service solo orquesta. Sin handler registrado → op no soportada.
-          const handler = this.handlers.get(op.table);
-          if (!handler) {
-            throw new BadRequestException({
-              code: 'sync.unsupported_op',
-              title: `Operación no soportada en v0: ${op.kind} sobre ${(op as any).table}`,
-            });
-          }
-          csConflicts.push(...(await handler.apply(q, op, inserted.id)));
-        }
-        return { deduped: false as const, conflicts: csConflicts };
+    for (const cs of [...aplicables].sort((a, b) => a.seq - b.seq)) {
+      const result = await this.aplicarChangeset(device.id, cs).catch((e) => {
+        /**
+         * Rechazo deliberado de un handler (400/403 con código), no un fallo de infraestructura.
+         *
+         * Hace falta además de la clasificación estática porque hay motivos que solo aparecen al
+         * aplicar: un handler que no acepta ese `kind` de operación sobre su tabla, o una
+         * validación de dominio. Antes cualquiera de los dos tumbaba el push entero y trancaba la
+         * cola igual que el 403 de permisos.
+         */
+        const motivo = this.rechazoDe(e);
+        if (!motivo || !body.supports_quarantine) throw e;
+        rechazados.push({ seq: cs.seq, ...motivo });
+        return null;
       });
+      if (result === null) continue; // apartado: la transacción no dejó nada aplicado
 
       if (result.deduped) {
         deduped++; // reintento del cliente → exactly-once
@@ -130,7 +164,158 @@ export class SyncService {
 
     await this.db.query(`UPDATE sync_devices SET last_sync_at = now(), updated_at = now() WHERE id = $1`, [device.id]);
     const cursor = await this.globalCursor();
-    return { accepted, deduped, conflicts, server_cursor: cursor };
+    return { accepted, deduped, rejected: rechazados, conflicts, server_cursor: cursor };
+  }
+
+  /**
+   * Registra y aplica UN changeset: entero o nada.
+   *
+   * `db.tx()` serializa la conexión y hace rollback si algo lanza, así que un changeset que falla
+   * no deja mitades — ni su propia fila en `sync_changesets`. Eso es lo que hace segura la
+   * cuarentena: lo apartado NO queda registrado como recibido, de modo que el mismo changeset se
+   * acepta sin más si el cliente lo reintenta cuando la causa desaparece (le devolvieron el rol,
+   * actualizó la app).
+   */
+  private aplicarChangeset(deviceId: string, cs: Changeset) {
+    return this.db.tx(async (q) => {
+      const inserted = await q.one<{ id: string }>(
+        `INSERT INTO sync_changesets (tenant_id, sync_device_id, seq, hlc, operations, status, received_at, applied_at)
+         VALUES ($1,$2,$3,$4,$5,'applied',now(),now())
+         ON CONFLICT (sync_device_id, seq) DO NOTHING RETURNING id`,
+        [this.db.tenant, deviceId, cs.seq, cs.hlc, JSON.stringify({ client_id: cs.id, schema_version: cs.schemaVersion, ops: cs.ops })],
+      );
+      const sinConflictos: { type: string; entity_id: string; detail: string }[] = [];
+      if (!inserted) return { deduped: true as const, conflicts: sinConflictos };
+
+      const csConflicts: { type: string; entity_id: string; detail: string }[] = [];
+      for (const op of cs.ops ?? []) {
+        // Cada tabla la aplica el SyncHandler de su módulo dueño (ADR-0008);
+        // sync.service solo orquesta. Sin handler registrado → op no soportada.
+        const handler = this.handlers.get(op.table);
+        if (!handler) {
+          throw new BadRequestException({
+            code: 'sync.unsupported_op',
+            title: `Operación no soportada en v0: ${op.kind} sobre ${(op as any).table}`,
+          });
+        }
+        csConflicts.push(...(await handler.apply(q, op, inserted.id)));
+      }
+      return { deduped: false as const, conflicts: csConflicts };
+    });
+  }
+
+  /** ¿El actor puede RECIBIR filas de esta tabla? Lo no declarado se filtra: la omisión deniega. */
+  private puedeRecibir(table: string): boolean {
+    if (SIN_FILTRAR_AL_ENVIAR.includes(table)) return true;
+    const cap = CAPACIDAD_DE_LECTURA[table];
+    return !!cap && actorPuede(cap, 'read');
+  }
+
+  /**
+   * Saca de cada changeset las operaciones de tablas que el rol no puede leer, y descarta los que
+   * quedan vacíos.
+   *
+   * **El cursor NO se toca.** Se filtra DESPUÉS de traer las filas y después de calcular
+   * `nextCursor` sobre las crudas: el cliente recibe menos changesets pero su cursor sigue
+   * avanzando igual, así que nunca queda un hueco ni un reintento infinito. Es la parte que había
+   * que cuidar — filtrar antes del `LIMIT` habría hecho que un lote entero de operaciones ajenas
+   * devolviera cero filas y el cliente se quedara pidiendo el mismo cursor para siempre.
+   */
+  private filtrarChangesets(rows: SyncChangesetRow[]): SyncChangesetRow[] {
+    const salida: SyncChangesetRow[] = [];
+    for (const r of rows) {
+      const ops = ((r.operations as { ops?: Op[] })?.ops ?? []).filter((o) => this.puedeRecibir(o.table));
+      if (!ops.length) continue; // nada que aplicar para este rol
+      salida.push({ ...r, operations: { ...(r.operations as object), ops } } as SyncChangesetRow);
+    }
+    return salida;
+  }
+
+  /**
+   * Separa el push en lo que se puede aplicar y lo que no, sin tocar la base.
+   *
+   * **Por qué la autorización vive acá y no alcanza con el interceptor.** El interceptor autoriza
+   * rutas, y `/sync/push` es UNA ruta bajo la capacidad `sincronizacion`, que todos los roles
+   * tienen porque sin ella el móvil no funciona. Adentro viajan escrituras a trece tablas
+   * distintas. Sin este chequeo el canal esquivaba la matriz entera: un veterinario recibía 403 en
+   * `PUT /animals/:id` y el MISMO cambio entraba por sync sin que nada lo mirara — verificado
+   * antes de arreglarlo, el animal quedaba renombrado.
+   *
+   * **La unidad de rechazo es el CHANGESET, nunca la operación.** Un changeset con una sola
+   * operación inaceptable se aparta completo: aceptar parte de él dejaría al dispositivo creyendo
+   * que subió todo. Lo que cambió respecto de la versión anterior no es la política, es el
+   * alcance — antes el rechazo se llevaba el push entero y con él la parte que sí se podía
+   * aplicar.
+   *
+   * Todo lo que se mira acá es estático —la tabla, la capacidad del rol, la existencia del
+   * handler—, así que se decide ANTES de abrir una transacción.
+   */
+  private clasificarChangesets(changesets: Changeset[]): { aplicables: Changeset[]; rechazados: RejectedChangesetDto[] } {
+    const aplicables: Changeset[] = [];
+    const rechazados: RejectedChangesetDto[] = [];
+    for (const cs of changesets) {
+      const motivo = this.motivoDeRechazo(cs);
+      if (motivo) rechazados.push({ seq: cs.seq, ...motivo });
+      else aplicables.push(cs);
+    }
+    return { aplicables, rechazados };
+  }
+
+  /**
+   * Por qué este changeset no se puede aplicar, o `null` si se puede.
+   *
+   * El mensaje dice QUÉ tabla faltó y el código es estable. Un 403 mudo en el canal de sync es de
+   * las cosas más difíciles de diagnosticar que existen: el trabajo del día ya está cargado en el
+   * teléfono y la persona necesita saber qué parte quedó afuera.
+   */
+  private motivoDeRechazo(cs: Changeset): Omit<RejectedChangesetDto, 'seq'> | null {
+    for (const op of cs.ops ?? []) {
+      const cap = CAPACIDAD_DE_ESCRITURA[op.table as SyncTable];
+      if (!cap)
+        return {
+          code: 'sync.tabla_desconocida',
+          title: `La tabla «${op.table}» no participa del protocolo de sincronización`,
+        };
+      if (!actorPuede(cap, 'write'))
+        return {
+          code: 'sync.sin_permiso',
+          title: 'Tu rol no puede sincronizar estos datos',
+          detail: `Escribir «${op.table}» requiere ${cap}.`,
+        };
+      // Una tabla declarada en la matriz pero sin handler registrado no la aplica nadie (ADR-0008).
+      // Se detecta con el resto de lo estático para que sea un changeset apartado y no un push
+      // caído: es el caso de una app vieja que emite una tabla que el servidor ya no atiende.
+      if (!this.handlers.get(op.table))
+        return {
+          code: 'sync.unsupported_op',
+          title: `Operación no soportada en v0: ${op.kind} sobre ${op.table}`,
+        };
+    }
+    return null;
+  }
+
+  /**
+   * El rechazo deliberado que trae una excepción, o `null` si no lo es.
+   *
+   * Solo 400 y 403 CON código: son las respuestas que el servidor elige dar porque el changeset no
+   * es aplicable, y volver a mandarlo igual daría el mismo resultado. Un 500, un timeout o una
+   * base caída no entran — ésos se propagan para que el cliente reintente, porque apartar un
+   * changeset sano por un problema del servidor sería pedirle a la persona que descarte trabajo
+   * bueno.
+   */
+  private rechazoDe(e: unknown): Omit<RejectedChangesetDto, 'seq'> | null {
+    if (!(e instanceof HttpException)) return null;
+    const status = e.getStatus();
+    if (status !== 400 && status !== 403) return null;
+    const cuerpo = e.getResponse() as { code?: string; title?: string; detail?: string } | string;
+    if (typeof cuerpo === 'string' || !cuerpo?.code) return null;
+    return { code: cuerpo.code, title: cuerpo.title ?? e.message, ...(cuerpo.detail ? { detail: cuerpo.detail } : {}) };
+  }
+
+  /** El rechazo como excepción HTTP, para el cliente que todavía no sabe apartar changesets. */
+  private excepcionDeRechazo(r: RejectedChangesetDto): HttpException {
+    const cuerpo = { code: r.code, title: r.title, ...(r.detail ? { detail: r.detail } : {}) };
+    return r.code === 'sync.sin_permiso' ? new ForbiddenException(cuerpo) : new BadRequestException(cuerpo);
   }
 
   async pull(deviceId: string, cursor: number, limit = 500): Promise<{ changesets: PulledChangesetDto[]; cursor: number }> {
@@ -152,7 +337,7 @@ export class SyncService {
       [device.id, nextCursor],
     );
     return {
-      changesets: rows.map((r) => ({
+      changesets: this.filtrarChangesets(rows).map((r) => ({
         server_seq: Number(r.server_seq),
         device_id: r.sync_device_id,
         seq: r.seq == null ? null : Number(r.seq),
@@ -211,7 +396,20 @@ export class SyncService {
        WHERE a.tenant_id = $1 AND a.deleted_at IS NULL AND a.status = 'active'`,
       [this.db.tenant],
     );
-    const farm = await this.db.one<any>(`SELECT id, name FROM farms WHERE id = $1`, [await this.db.defaultFarm()]);
+    // La ZONA de la finca viaja con el bootstrap, que es el momento en que el teléfono adopta esta
+    // finca: queda persistida y por lo tanto disponible OFFLINE, que es cuando el móvil tiene que
+    // servir. Sin ella el teléfono fechaba con su propia zona, y el día de trabajo pertenece a la
+    // finca — un veterinario que carga desde otro país anota en el día de la finca, no en el suyo.
+    //
+    // Sale de `organizations` y no de `farms` porque ahí es donde vive (se deriva del país al
+    // registrar). Es la MISMA columna que ya leen la web y el servidor: una sola fuente.
+    const farm = await this.db.one<any>(
+      `SELECT f.id, f.name, o.timezone
+         FROM farms f
+         JOIN organizations o ON o.id = f.tenant_id
+        WHERE f.id = $1`,
+      [await this.db.defaultFarm()],
+    );
 
     const products = await this.db.query<any>(
       `SELECT id, name, type, withdrawal_meat_days, withdrawal_milk_hours, default_dose
@@ -335,7 +533,28 @@ export class SyncService {
       })),
     ];
 
-    return { cursor, farm, rows: bootstrapRows };
+    /**
+     * El bootstrap manda CINCO tablas en una sola ruta, y el interceptor solo autorizó la ruta. Sin
+     * este filtro, un contador —a quien `GET /animals` le devuelve 403— recibía acá los 65 animales
+     * de la finca, más lotes, tareas y el catálogo veterinario.
+     *
+     * Se filtra al final y no en cada consulta a propósito: las cinco arman `bootstrapRows` con la
+     * misma forma `{table, rowId, state}`, así que un único punto de corte no puede olvidarse de
+     * una — y la próxima tabla que alguien sume queda filtrada por defecto, porque lo que no está
+     * declarado en `CAPACIDAD_DE_LECTURA` no se envía.
+     */
+    /**
+     * Las capacidades viajan con el bootstrap por el MISMO motivo que la zona horaria de la finca:
+     * el teléfono tiene que poder decidir qué ofrecer parado en el potrero, sin señal. Sin esto la
+     * app muestra los doce botones de captura a todo el mundo, y un operario que registra un
+     * servicio reproductivo se entera del 403 recién al sincronizar — con el trabajo del día hecho.
+     *
+     * Va la matriz RESUELTA, no el nombre del rol: traducir rol → permisos en el cliente sería una
+     * segunda copia de `matrix.ts`, y las dos copias se separan.
+     */
+    const capabilities = capacidadesDe(this.db.role ?? '');
+
+    return { cursor, farm, capabilities, rows: bootstrapRows.filter((r) => this.puedeRecibir(r.table)) };
   }
 
   /** Panel de flota (doc Catálogo A4). */
@@ -344,7 +563,10 @@ export class SyncService {
       this.db.query(
         `SELECT d.id, d.platform, d.device_name, d.app_version, d.last_sync_at, d.sync_cursor::int, d.status,
                 (SELECT count(*)::int FROM sync_changesets c WHERE c.sync_device_id = d.id) AS changesets_pushed
-         FROM sync_devices d WHERE d.tenant_id = $1 AND d.deleted_at IS NULL ORDER BY d.created_at`,
+         FROM sync_devices d WHERE d.tenant_id = $1 AND d.deleted_at IS NULL
+         -- Los activos primero: es la lista desde la que se da de baja, y un revocado ya no ocupa
+         -- lugar del plan. Se siguen mostrando para que se vea qué pasó con un teléfono viejo.
+         ORDER BY (d.status = 'active') DESC, d.created_at`,
         [this.db.tenant],
       ),
       this.globalCursor(),
@@ -387,6 +609,56 @@ export class SyncService {
       [this.db.tenant],
     );
     return r?.c ?? 0;
+  }
+
+  /**
+   * Da de baja un dispositivo y LIBERA su lugar del plan.
+   *
+   * Faltaba la puerta, no el mecanismo: `sync_devices.status` ya contemplaba `'revoked'`,
+   * `assertDevice` ya rechaza push/pull/bootstrap de un revocado, y el consumo del plan ya cuenta
+   * solo los `active`. Las tres piezas estaban construidas y no había forma de llegar a ellas.
+   *
+   * Sin esto, cada teléfono que se pierde, se cambia o reinstala la app quema un lugar PARA
+   * SIEMPRE. Con el plan básico son tres: al tercer cambio de celular el productor se queda sin
+   * poder usar la app en el campo, y la única salida es pagar un plan más caro por dispositivos
+   * que ya no existen.
+   *
+   * QUIÉN PUEDE: cada quien da de baja los suyos; el dueño y el administrador, cualquiera de la
+   * finca — el caso del empleado que se fue con la app instalada, que es cuando más urge. La
+   * comprobación va acá y no en la matriz porque la ruta cae bajo `sincronizacion`, que todos los
+   * roles tienen: sin ella un operario podría desconectarle el teléfono al veterinario.
+   *
+   * ES IDEMPOTENTE. Dar de baja algo ya dado de baja no es un error: es el estado que se pedía. Un
+   * 409 acá solo obligaría a la pantalla a distinguir dos formas de éxito.
+   */
+  async revokeDevice(id: string) {
+    const t = this.db.tenant;
+    const actor = requestContext.getStore();
+
+    const device = await this.db.one<{ id: string; user_id: string; status: string; platform: string }>(
+      `SELECT id, user_id, status, platform FROM sync_devices
+       WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`,
+      [id, t],
+    );
+    if (!device) throw new NotFoundException({ code: 'sync.device_not_found', title: 'Dispositivo no encontrado' });
+
+    const esPropio = device.user_id === actor?.userId;
+    const mandaEnLaFinca = actor?.role === 'owner' || actor?.role === 'admin';
+    if (!esPropio && !mandaEnLaFinca)
+      throw new ForbiddenException({
+        code: 'sync.device_ajeno',
+        title: 'Solo el propietario o el administrador pueden dar de baja el dispositivo de otra persona',
+      });
+
+    if (device.status !== 'active') return { revoked: true, already: true };
+
+    // `push_token` se limpia junto con la baja: si quedara, el transporte push seguiría mandando
+    // avisos de la finca a un teléfono que ya no pertenece a nadie.
+    await this.db.query(
+      `UPDATE sync_devices SET status = 'revoked', push_token = NULL, updated_at = now() WHERE id = $1`,
+      [id],
+    );
+    return { revoked: true, already: false };
   }
 
   private async assertDevice(id: string) {

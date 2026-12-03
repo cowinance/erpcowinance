@@ -4,6 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { DbService } from '../../db/db.service';
 import { ReproService } from './repro.service';
+import { ReproStatusService } from './repro-status.service';
 import { ServicePlanService } from './service-plan.service';
 import { ReproReportsService } from './repro-reports.service';
 import { SemenService } from '../genetics/semen.service';
@@ -11,6 +12,10 @@ import { StrawsService } from '../genetics/straws.service';
 import { EmbryosService } from '../genetics/embryos.service';
 import type { WeaningService } from './weaning.service';
 import type { TaskService } from '../tasks/task.service';
+import { InbreedingService } from '../genetics/inbreeding.service';
+import { MovementService } from '../../modules/land/movement.service';
+import { SyncVersionStore } from '../../modules/sync/registry/sync-version.store';
+import { ServerOriginChangesetWriter } from '../../modules/sync/registry/server-origin-changeset.writer';
 
 /**
  * Reproducción E5 — reportes: KPIs de período (servicios, concepción, partos vivos/muertos, abortos,
@@ -46,8 +51,9 @@ describe('repro — reportes reproductivos (E5)', () => {
     process.env.SEED_DEMO = 'on';
     db = new DbService();
     await db.onModuleInit();
-    repro = new ReproService(db, {} as WeaningService, {} as TaskService, new SemenService(db, new StrawsService(db)), new EmbryosService(db, new StrawsService(db)), new StrawsService(db), new ServicePlanService(db, new StrawsService(db)));
-    reports = new ReproReportsService(db, repro);
+    const status = new ReproStatusService(db);
+    repro = new ReproService(db, {} as WeaningService, {} as TaskService, new SemenService(db, new StrawsService(db)), new EmbryosService(db, new StrawsService(db)), new StrawsService(db), new ServicePlanService(db, new StrawsService(db)), new InbreedingService(db), new MovementService(db, new SyncVersionStore(db), new ServerOriginChangesetWriter(db)), status);
+    reports = new ReproReportsService(db, status);
     t = (await db.query<{ id: string }>(`SELECT id FROM organizations ORDER BY created_at LIMIT 1`))[0].id;
     farmId = (await db.query<{ id: string }>(`SELECT id FROM farms WHERE tenant_id = $1 LIMIT 1`, [t]))[0].id;
     speciesId = (await db.query<{ id: string }>(`SELECT id FROM species WHERE code = 'bovine'`))[0].id;
@@ -87,11 +93,28 @@ describe('repro — reportes reproductivos (E5)', () => {
   it('summary: servicios, tasa de concepción, partos vivos/muertos, abortos, destete', async () => {
     const s: any = await reports.summary();
     expect(s.services.total).toBeGreaterThanOrEqual(2);
-    expect(s.diagnoses.conception_rate_pct).not.toBeNull(); // 1 preñada / (1+1) = 50
+    // La tasa sale de los SERVICIOS, no de los diagnósticos: es la definición de zootecnia y la
+    // misma que usa el reporte por toro. Contada sobre diagnósticos, una finca que registra solo los
+    // positivos —lo habitual— daba 100% para siempre.
+    // Se afirma la DEFINICIÓN, no una cifra: el resumen cuenta también lo que trae el seed, y atar
+    // el test a un número concreto lo haría frágil sin probar nada más.
+    expect(s.conception_rate_pct).toBe(+((s.diagnoses.pregnant / s.services.total) * 100).toFixed(1));
+    // Y las dos definiciones dan DISTINTO cuando faltan diagnósticos negativos, que es el caso que
+    // hacía que la finca demo reportara 100%.
+    expect(s.diagnoses.positive_pct).toBeGreaterThan(s.conception_rate_pct);
     expect(s.calvings.live).toBeGreaterThanOrEqual(1);
     expect(s.calvings.dead).toBeGreaterThanOrEqual(1);
     expect(s.abortions).toBeGreaterThanOrEqual(1);
-    expect(s.avg_days_open).toBeGreaterThan(0);
+    expect(s.avg_days_since_calving_open).toBeGreaterThan(0);
+  });
+
+  it('LA TASA Y LOS SERVICIOS POR CONCEPCIÓN SON EL MISMO NÚMERO, AL DERECHO Y AL REVÉS', async () => {
+    // Es lo que no cerraba: el resumen decía «100%» y «1,41 servicios por concepción» uno al lado del
+    // otro. Si la tasa se cuenta sobre servicios, es exactamente el inverso — y si algún día alguien
+    // vuelve a cambiar una de las dos cuentas, esto lo dice.
+    const s: any = await reports.summary();
+    if (s.conception_rate_pct == null || s.services_per_conception == null) return;
+    expect(+(100 / s.services_per_conception).toFixed(1)).toBeCloseTo(s.conception_rate_pct, 0);
   });
 
   it('desempeño por toro: servicios, concepciones y tasa', async () => {

@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InvalidLotError, Sex, computeFeedlotMetrics, validateLotInput } from '@cowinance/domain';
 import { DbService } from '../../db/db.service';
+import { assertUniqueName } from '../../common/unique-name';
 
 /**
  * Lotes y rodeos (B1): alta, listado, detalle, métricas, alertas operativas, edición, archivado e
@@ -51,6 +52,7 @@ export class LotsService {
 
   async createLot(body: any) {
     const input = this.validateLot(() => validateLotInput(body));
+    await assertUniqueName(this.db, 'lots', input.name);
     const t = this.db.tenant;
     const farm = (await this.db.one<{ id: string }>(`SELECT id FROM farms WHERE tenant_id = $1 ORDER BY created_at LIMIT 1`, [t]))?.id;
     if (!farm) throw new BadRequestException({ code: 'lot.no_farm', title: 'No hay finca para asociar el lote' });
@@ -60,17 +62,28 @@ export class LotsService {
     );
   }
 
+  /**
+   * Listado de lotes con sus contadores.
+   *
+   * Los agregados de peso van contra `weighings`, la TABLA, y no contra `v_weighings`, la vista.
+   * La vista existe para derivar la GDP con un `LAG` sobre los pesajes de cada animal; acá se
+   * necesita el último peso y si existe un pesaje reciente, y ninguna de las dos cosas la usa. Al
+   * consultarla desde un LATERAL por animal, cada lote pagaba el cálculo de esa ventana tantas
+   * veces como animales tuviera: con 3.000 animales, este listado de SEIS filas tardaba 5 segundos.
+   *
+   * `lotMetrics` sí conserva la vista, porque ahí la GDP se usa de verdad.
+   */
   async lots(includeArchived = false) {
     const rows = await this.db.query<any>(
       `SELECT l.id, l.name, l.purpose, l.is_active, l.current_paddock_id, p.name AS paddock_name,
               (SELECT count(*)::int FROM animals a WHERE a.current_lot_id = l.id AND a.status='active' AND a.deleted_at IS NULL) AS animal_count,
               (SELECT round(avg(lw.weight_kg))::int FROM animals a
-                 LEFT JOIN LATERAL (SELECT weight_kg FROM v_weighings w WHERE w.animal_id=a.id AND w.deleted_at IS NULL ORDER BY weighed_at DESC, created_at DESC, id DESC LIMIT 1) lw ON true
+                 LEFT JOIN LATERAL (SELECT weight_kg FROM weighings w WHERE w.animal_id=a.id AND w.tenant_id=l.tenant_id AND w.deleted_at IS NULL ORDER BY weighed_at DESC, created_at DESC, id DESC LIMIT 1) lw ON true
                  WHERE a.current_lot_id = l.id AND a.status='active' AND a.deleted_at IS NULL) AS avg_weight_kg,
               (SELECT count(*)::int FROM animals a WHERE a.current_lot_id = l.id AND a.status='active' AND a.deleted_at IS NULL
                  AND NOT EXISTS(SELECT 1 FROM animal_identifiers ai WHERE ai.animal_id=a.id AND ai.type='visual' AND ai.deleted_at IS NULL)) AS sin_id,
               (SELECT count(*)::int FROM animals a WHERE a.current_lot_id = l.id AND a.status='active' AND a.deleted_at IS NULL
-                 AND NOT EXISTS(SELECT 1 FROM v_weighings w WHERE w.animal_id=a.id AND w.deleted_at IS NULL AND w.weighed_at >= CURRENT_DATE - 90)) AS sin_pesaje,
+                 AND NOT EXISTS(SELECT 1 FROM weighings w WHERE w.animal_id=a.id AND w.tenant_id=a.tenant_id AND w.deleted_at IS NULL AND w.weighed_at >= CURRENT_DATE - 90)) AS sin_pesaje,
               (SELECT count(DISTINCT a.category_id)::int FROM animals a WHERE a.current_lot_id = l.id AND a.status='active' AND a.deleted_at IS NULL) AS categorias
        FROM lots l LEFT JOIN paddocks p ON p.id = l.current_paddock_id
        WHERE l.tenant_id = $1 AND (l.deleted_at IS NULL OR $2) ORDER BY l.is_active DESC, l.name`,
@@ -214,7 +227,7 @@ export class LotsService {
       ),
       this.db.one<any>(
         `SELECT count(*) FILTER (WHERE NOT EXISTS(SELECT 1 FROM animal_identifiers ai WHERE ai.animal_id=a.id AND ai.type='visual' AND ai.deleted_at IS NULL))::int AS sin_id,
-                count(*) FILTER (WHERE NOT EXISTS(SELECT 1 FROM v_weighings w WHERE w.animal_id=a.id AND w.deleted_at IS NULL AND w.weighed_at >= CURRENT_DATE - 90))::int AS sin_pesaje,
+                count(*) FILTER (WHERE NOT EXISTS(SELECT 1 FROM weighings w WHERE w.animal_id=a.id AND w.tenant_id=a.tenant_id AND w.deleted_at IS NULL AND w.weighed_at >= CURRENT_DATE - 90))::int AS sin_pesaje,
                 count(DISTINCT a.category_id)::int AS categorias
          FROM animals a WHERE a.current_lot_id=$1 AND a.tenant_id=$2 AND a.status='active' AND a.deleted_at IS NULL`,
         [id, t],
@@ -239,6 +252,7 @@ export class LotsService {
       // Reusa la regla única para nombre/propósito (usa el nombre actual si sólo cambia el propósito).
       const current = await this.db.one<any>(`SELECT name FROM lots WHERE id=$1 AND tenant_id=$2`, [id, t]);
       const input = this.validateLot(() => validateLotInput({ name: body?.name ?? current!.name, purpose: body?.purpose }));
+      await assertUniqueName(this.db, 'lots', input.name, id);
       args.push(input.name);
       sets.push(`name=$${args.length}`);
       args.push(input.purpose);
@@ -247,6 +261,9 @@ export class LotsService {
     // El potrero NO se edita como campo: cambiarlo es una rotación del lote completo (los animales lo
     // siguen y queda historial). Ese cambio pasa por POST /lots/:id/rotate (reusa land.moveLot).
     if (body?.is_active !== undefined) {
+      // Archivar por acá es archivar igual: la misma guarda que `DELETE`. Reactivar no necesita
+      // ninguna — un lote vacío que vuelve a estar disponible no rompe nada.
+      if (!body.is_active) await this.assertLotEmptyToArchive(id);
       args.push(Boolean(body.is_active));
       sets.push(`is_active=$${args.length}`);
     }
@@ -255,16 +272,33 @@ export class LotsService {
     return this.getLot(id);
   }
 
+  /**
+   * Un lote no se archiva con animales adentro.
+   *
+   * Vive en un método porque había DOS puertas al mismo estado y solo una tenía guarda: `DELETE`
+   * contestaba «el lote tiene 21 animales; reasignalos antes de archivarlo», y `PUT {is_active:
+   * false}` lo archivaba con los 21 puestos. Y el estado que quedaba era un callejón sin salida: a
+   * un lote archivado no se le pueden mover animales (`movement.lot_archived`), así que los que
+   * estaban adentro quedaban en un lote que ya no podía recibir a nadie.
+   *
+   * La regla es la misma para las dos puertas, así que se escribe una vez. Copiarla habría durado
+   * hasta que apareciera la tercera.
+   */
+  private async assertLotEmptyToArchive(id: string) {
+    const occ = await this.db.one<{ n: number }>(
+      `SELECT count(*)::int AS n FROM animals WHERE current_lot_id=$1 AND tenant_id=$2 AND status='active' AND deleted_at IS NULL`,
+      [id, this.db.tenant],
+    );
+    if ((occ?.n ?? 0) > 0)
+      throw new ConflictException({ code: 'lot.occupied', title: `El lote tiene ${occ!.n} animales; reasignalos antes de archivarlo` });
+  }
+
   /** Archiva un lote. Se bloquea si tiene animales activos (reasignarlos primero). */
   async deleteLot(id: string) {
     const t = this.db.tenant;
     const lot = await this.db.one<any>(`SELECT id FROM lots WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, [id, t]);
     if (!lot) throw new NotFoundException({ code: 'lot.not_found', title: 'Lote no encontrado' });
-    const occ = await this.db.one<{ n: number }>(
-      `SELECT count(*)::int AS n FROM animals WHERE current_lot_id=$1 AND tenant_id=$2 AND status='active' AND deleted_at IS NULL`,
-      [id, t],
-    );
-    if ((occ?.n ?? 0) > 0) throw new ConflictException({ code: 'lot.occupied', title: `El lote tiene ${occ!.n} animales; reasignalos antes de archivarlo` });
+    await this.assertLotEmptyToArchive(id);
     await this.db.query(`UPDATE lots SET is_active=false, deleted_at=now(), updated_at=now() WHERE id=$1 AND tenant_id=$2`, [id, t]);
     return { id, deleted: true };
   }

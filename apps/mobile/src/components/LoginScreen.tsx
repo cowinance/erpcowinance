@@ -2,12 +2,14 @@ import { useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useSync, API_URL } from '@/sync/SyncContext';
-import { Button } from '@/components/ui';
-import { T } from '@/theme';
+import { FormScroll, Button } from '@/components/ui';
+import { useStyles, useTheme, type Theme } from '@/useTheme';
 
 type Mode = 'login' | 'forgot' | 'forgot-sent';
 
 export function LoginScreen() {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
   const sync = useSync();
   const [mode, setMode] = useState<Mode>('login');
   const [email, setEmail] = useState('');
@@ -53,9 +55,29 @@ export function LoginScreen() {
 
   return (
     <SafeAreaView style={styles.root}>
+      {/*
+        El formulario centrado también se lo come el teclado: en un iPhone chico, con el teclado
+        abierto queda menos de la mitad de la pantalla y los campos de email y contraseña caen debajo.
+        Es la PRIMERA pantalla de la app — la que ve alguien que todavía no confía en ella.
+
+        Acá no sirve `automaticallyAdjustKeyboardInsets` porque no hay ScrollView que correr: el
+        contenido está centrado con flex. `FormScroll` resuelve las dos cosas — deja el contenido
+        centrado mientras entra, y lo vuelve desplazable cuando el teclado le come el alto.
+      */}
+      <FormScroll
+        style={{ width: '100%' }}
+        contentContainerStyle={styles.scrollBody}
+        showsVerticalScrollIndicator={false}
+      >
       <View style={styles.box}>
         <View style={styles.logo}>
-          <Text style={{ color: '#fff', fontSize: 20, fontWeight: '800' }}>C</Text>
+          {/*
+            La ÚNICA que no escala en toda la app, y a propósito: esta «C» no es texto que alguien
+            lea, es el logo dibujado con una letra. Su caja es un cuadrado de 56 con esquinas
+            redondeadas —una marca, no un contenedor— y agrandar la letra la desborda sin que nadie
+            gane nada. Todo lo demás de esta pantalla sí escala.
+          */}
+          <Text allowFontScaling={false} style={{ color: '#fff', fontSize: 20, fontWeight: '800' }}>C</Text>
         </View>
         <Text style={styles.title}>Cowinance</Text>
         <Text style={styles.subtitle}>El sistema operativo de tu finca</Text>
@@ -78,11 +100,20 @@ export function LoginScreen() {
               placeholder="Contraseña"
               placeholderTextColor={T.ink3}
               secureTextEntry
+              // El campo de email ya los declaraba; este no, y es el que más duele. `secureTextEntry`
+              // suele alcanzar para que el teclado no sugiera ni capitalice, pero no está
+              // garantizado: depende del teclado instalado, y en Android hay muchos. Una mayúscula
+              // de más en la primera letra devuelve un 401 idéntico al de una contraseña
+              // equivocada, así que la persona reescribe lo mismo y vuelve a fallar.
+              autoCapitalize="none"
+              autoCorrect={false}
+              autoComplete="current-password"
+              textContentType="password"
               style={styles.input}
             />
             {!!error && <Text style={styles.error}>{error}</Text>}
             <Button label={busy ? 'Ingresando…' : 'Ingresar'} onPress={submitLogin} disabled={busy || !email || !password} />
-            <Pressable onPress={() => { setMode('forgot'); setError(''); }} hitSlop={8}>
+            <Pressable accessibilityRole="button" onPress={() => { setMode('forgot'); setError(''); }} hitSlop={8}>
               <Text style={styles.link}>¿Olvidaste tu contraseña?</Text>
             </Pressable>
             <Text style={styles.hint}>El primer ingreso descarga tu finca al dispositivo; después funciona sin señal.</Text>
@@ -104,7 +135,7 @@ export function LoginScreen() {
             />
             {!!error && <Text style={styles.error}>{error}</Text>}
             <Button label={busy ? 'Enviando…' : 'Enviar enlace'} onPress={submitForgot} disabled={busy || !email} />
-            <Pressable onPress={goLogin} hitSlop={8}>
+            <Pressable accessibilityRole="button" onPress={goLogin} hitSlop={8}>
               <Text style={styles.link}>Volver a ingresar</Text>
             </Pressable>
           </View>
@@ -120,12 +151,18 @@ export function LoginScreen() {
           </View>
         )}
       </View>
+      </FormScroll>
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: T.canvas, alignItems: 'center', justifyContent: 'center' },
+const makeStyles = (T: Theme) =>
+  StyleSheet.create({
+  root: { flex: 1, backgroundColor: T.canvas },
+  // `flexGrow` y `justifyContent` en el CONTENEDOR del scroll: así el formulario queda centrado
+  // mientras sobra alto, y se vuelve desplazable cuando el teclado lo reduce. Centrarlo en el
+  // `root` lo dejaba clavado y el teclado le comía los campos.
+  scrollBody: { flexGrow: 1, alignItems: 'center', justifyContent: 'center' },
   box: { width: '100%', maxWidth: 360, alignItems: 'center', paddingHorizontal: T.space['6'] },
   logo: {
     width: 56,
@@ -139,7 +176,9 @@ const styles = StyleSheet.create({
   title: { fontSize: T.compat['22'], fontWeight: '700', color: T.ink },
   subtitle: { fontSize: T.type.body, color: T.ink3, marginTop: T.space['0.5'] },
   input: {
-    height: 46,
+    // 46 propio → el mismo mínimo que el resto de los campos de la app. Ver `control` en el tema.
+    minHeight: T.control.base,
+    paddingVertical: T.control.padY,
     borderWidth: 1,
     borderColor: T.borderStrong,
     borderRadius: T.radiusSm,

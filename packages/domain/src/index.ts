@@ -14,6 +14,7 @@ export * from './events';
 export * from './commerce';
 // Servicios de dominio — finanzas: partida doble balanceada (F-1/F-2).
 export * from './finance';
+export * from './onboarding';
 // Servicios de dominio — nutrición: composición de raciones (N-1).
 export * from './nutrition';
 // Servicios de dominio — RRHH: totales de liquidación de sueldos (H-2).
@@ -46,3 +47,8 @@ export * from './traceability';
 export * from './machinery';
 // Inventario — rotación, cobertura y punto de reposición derivado del consumo (Fase 4).
 export * from './inventory';
+// Agricultura — rinde por hectárea derivado, índice por cultivo y margen con precio real (Fase 4).
+export * from './agriculture';
+// Tiempo — fecha calendario en la zona de la finca (el día de trabajo no es el de UTC).
+export * from './time';
+export * from './catalog';

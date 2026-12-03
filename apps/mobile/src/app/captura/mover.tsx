@@ -5,19 +5,22 @@
  * con contador de sesión, patrón idéntico a las demás capturas.
  */
 import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSync, AnimalRow } from '@/sync/SyncContext';
 import { AnimalPickerLocal } from '@/components/AnimalPickerLocal';
-import { Button } from '@/components/ui';
-import { T } from '@/theme';
+import { FormScroll, Button } from '@/components/ui';
+import { useStyles, useTheme, type Theme } from '@/useTheme';
+import * as haptics from '@/lib/haptics';
 
 const REASONS = ['Rotación', 'Destete', 'Sanitario', 'Venta'];
 const CLEAR = 'clear';
 
 export default function MoverCapture() {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
   const sync = useSync();
   const lots = sync.lots();
   const [animal, setAnimal] = useState<AnimalRow | null>(null);
@@ -32,6 +35,7 @@ export default function MoverCapture() {
     if (!animal || dest === '') return;
     const toLotId = dest === CLEAR ? null : dest;
     sync.captureMovement(animal.id, toLotId, reason || undefined);
+    haptics.ok();
     const lotName = dest === CLEAR ? 'sin lote' : lots.find((l) => l.id === dest)?.name ?? 'lote';
     setSuccess(`${animal.tag} → ${lotName} · se reflejará al sincronizar`);
     setCount((c) => c + 1);
@@ -42,9 +46,9 @@ export default function MoverCapture() {
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: T.canvas }}>
-      <ScrollView contentContainerStyle={{ padding: T.space['4'], gap: 14 }}>
+      <FormScroll contentContainerStyle={{ padding: T.space['4'], gap: 14 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-          <Pressable onPress={() => router.back()} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}>
+          <Pressable accessibilityRole="button" onPress={() => router.back()} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}>
             <Ionicons name="chevron-back" size={18} color={T.ink2} />
             <Text style={{ fontSize: T.type.body, color: T.ink2 }}>Volver</Text>
           </Pressable>
@@ -68,13 +72,13 @@ export default function MoverCapture() {
             {lots.map((l) => {
               const sel = dest === l.id;
               return (
-                <Pressable key={l.id} onPress={() => setDest(l.id)} style={[styles.option, sel && styles.optionSel]}>
+                <Pressable accessibilityRole="button" key={l.id} onPress={() => setDest(l.id)} style={[styles.option, sel && styles.optionSel]}>
                   <Text style={[styles.optionName, sel && { color: T.brand700 }]}>{l.name}</Text>
                   <Text style={styles.optionSub}>{l.paddock_name ?? 'sin potrero'}</Text>
                 </Pressable>
               );
             })}
-            <Pressable onPress={() => setDest(CLEAR)} style={[styles.option, dest === CLEAR && styles.optionSel]}>
+            <Pressable accessibilityRole="button" onPress={() => setDest(CLEAR)} style={[styles.option, dest === CLEAR && styles.optionSel]}>
               <Text style={[styles.optionName, dest === CLEAR && { color: T.brand700 }]}>Sacar del lote</Text>
               <Text style={styles.optionSub}>El animal queda sin lote</Text>
             </Pressable>
@@ -87,7 +91,7 @@ export default function MoverCapture() {
             {REASONS.map((r) => {
               const sel = reason === r;
               return (
-                <Pressable key={r} onPress={() => setReason(sel ? '' : r)} style={[styles.chip, sel && styles.optionSel]}>
+                <Pressable accessibilityRole="button" key={r} onPress={() => setReason(sel ? '' : r)} style={[styles.chip, sel && styles.optionSel]}>
                   <Text style={[styles.chipText, sel && { color: T.brand700 }]}>{r}</Text>
                 </Pressable>
               );
@@ -113,15 +117,17 @@ export default function MoverCapture() {
         <Text style={{ fontSize: T.type.caption, color: T.ink3, textAlign: 'center' }}>
           Se guarda local y se sube solo al sincronizar. El nuevo lote se refleja después de sincronizar.
         </Text>
-      </ScrollView>
+      </FormScroll>
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (T: Theme) =>
+  StyleSheet.create({
   label: { fontSize: T.type.label, fontWeight: '600', color: T.ink2, marginBottom: T.space['1.5'] },
   input: {
-    height: 44,
+    minHeight: T.control.base,
+    paddingVertical: T.control.padY,
     borderWidth: 1,
     borderColor: T.borderStrong,
     borderRadius: T.radiusSm,

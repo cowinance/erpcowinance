@@ -1,8 +1,9 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'crypto';
-import { InvalidLotError, InvalidPolygonError, polygonAreaHa, toPolygonGeoJSON, validateLotInput } from '@cowinance/domain';
+import { InvalidLotError, InvalidPolygonError, polygonAreaHa, toPolygonGeoJSON, validateDeclaredAreaHa, validateLotInput } from '@cowinance/domain';
 import { DbService, type Q } from '../../db/db.service';
 import { MovementService, type MovementIntent } from './movement.service';
+import { assertUniqueName } from '../../common/unique-name';
 
 @Injectable()
 export class LandService {
@@ -43,8 +44,10 @@ export class LandService {
    * conserva el `area_ha` provisto (potrero sin mapear todavía).
    */
   private geometry(body: any): { boundary: string | null; areaHa: number | null } {
-    if (body?.boundary == null) return { boundary: null, areaHa: body?.area_ha != null ? Number(body.area_ha) : null };
     try {
+      // Sin dibujo, la superficie es la que se declara — y ahora se valida: se aceptaba `-50`, que
+      // daba carga animal negativa, y un texto se guardaba como `null` sin avisar que estaba mal.
+      if (body?.boundary == null) return { boundary: null, areaHa: validateDeclaredAreaHa(body?.area_ha) };
       const geo = toPolygonGeoJSON(body.boundary);
       return { boundary: JSON.stringify(geo), areaHa: polygonAreaHa(geo) };
     } catch (e) {
@@ -57,6 +60,7 @@ export class LandService {
     const name = String(body?.name ?? '').trim();
     if (!name) throw new BadRequestException({ code: 'paddock.missing_name', title: 'name es obligatorio' });
     const t = this.db.tenant;
+    await assertUniqueName(this.db, 'paddocks', name);
     const farm = (await this.db.one<{ id: string }>(`SELECT id FROM farms WHERE tenant_id = $1 ORDER BY created_at LIMIT 1`, [t]))?.id;
     if (!farm) throw new BadRequestException({ code: 'paddock.no_farm', title: 'No hay finca para el potrero' });
     const { boundary, areaHa } = this.geometry(body);
@@ -77,6 +81,7 @@ export class LandService {
     if (body?.name != null) {
       const name = String(body.name).trim();
       if (!name) throw new BadRequestException({ code: 'paddock.missing_name', title: 'name no puede quedar vacío' });
+      await assertUniqueName(this.db, 'paddocks', name, id);
       args.push(name);
       sets.push(`name=$${args.length}`);
     }
@@ -91,7 +96,32 @@ export class LandService {
       args.push(areaHa);
       sets.push(`area_ha=$${args.length}`);
     } else if (body?.area_ha !== undefined) {
-      args.push(body.area_ha != null ? Number(body.area_ha) : null);
+      /*
+       * Con un dibujo cargado, la superficie NO se escribe a mano: se mide.
+       *
+       * El alta ya lo hacía —mandar `area_ha` junto con un polígono no tenía efecto, ganaba lo
+       * medido— pero la edición dejaba pisarlo después, y las dos versiones convivían sin que nada
+       * las comparara: 500 ha declaradas sobre un polígono de 9. De ese número salen la carga del
+       * mapa y los kg/ha del rendimiento, así que la que mandaba era la escrita a mano.
+       *
+       * No es una política nueva: es la que ya había, aplicada también a esta puerta. Y el mensaje
+       * dice cómo salir — corregir el dibujo, o borrarlo si la superficie viene de otro lado.
+       */
+      const conDibujo = await this.db.one<{ id: string }>(
+        `SELECT id FROM paddocks WHERE id=$1 AND tenant_id=$2 AND boundary IS NOT NULL AND deleted_at IS NULL`,
+        [id, t],
+      );
+      if (conDibujo)
+        throw new ConflictException({
+          code: 'paddock.area_is_derived',
+          title: 'La superficie de este potrero sale de su dibujo en el mapa. Corregí el dibujo, o borralo si la superficie viene de otro lado.',
+        });
+      try {
+        args.push(validateDeclaredAreaHa(body.area_ha));
+      } catch (e) {
+        if (e instanceof InvalidPolygonError) throw new BadRequestException({ code: 'paddock.invalid_area', title: e.reason });
+        throw e;
+      }
       sets.push(`area_ha=$${args.length}`);
     }
     if (sets.length === 0) throw new BadRequestException({ code: 'paddock.no_changes', title: 'Nada para actualizar' });
@@ -112,6 +142,30 @@ export class LandService {
       [id, t],
     );
     if ((occ?.n ?? 0) > 0) throw new ConflictException({ code: 'paddock.occupied', title: `El potrero tiene ${occ!.n} animales; movelos antes de borrarlo` });
+
+    /*
+     * Un LOTE asignado también lo bloquea, no solo los animales.
+     *
+     * La guarda contaba cabezas, así que un potrero con un lote vacío adentro se borraba sin más — y
+     * el lote quedaba apuntando a un potrero que ya no existe. Comprobado: «Cuarentena» siguió
+     * mostrando «Bajo Grande» en la lista de lotes después de borrarlo.
+     *
+     * El nombre viejo se sigue viendo porque las consultas no filtran potreros borrados, y eso está
+     * BIEN donde corresponde: en el historial de movimientos el animal estuvo ahí de verdad, y
+     * borrarle el nombre al pasado sería peor. Lo que no puede pasar es que el estado ACTUAL apunte
+     * a algo borrado, y eso se arregla acá, no en los joins.
+     */
+    const conLote = await this.db.one<{ n: number; nombres: string }>(
+      `SELECT count(*)::int AS n, string_agg(name, ', ' ORDER BY name) AS nombres
+         FROM lots WHERE current_paddock_id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
+      [id, t],
+    );
+    if ((conLote?.n ?? 0) > 0)
+      throw new ConflictException({
+        code: 'paddock.has_lots',
+        title: `${conLote!.nombres} ${conLote!.n === 1 ? 'está' : 'están'} en este potrero; movélo${conLote!.n === 1 ? '' : 's'} antes de borrarlo`,
+      });
+
     await this.db.query(`UPDATE paddocks SET is_active=false, deleted_at=now(), updated_at=now() WHERE id=$1 AND tenant_id=$2`, [id, t]);
     return { id, deleted: true };
   }
@@ -169,6 +223,32 @@ export class LandService {
         movementId: randomUUID(),
         emitServerOrigin: true,
       });
+
+      /*
+       * 3) El PASTOREO sigue a la rotación: se cierra el del potrero que deja y se abre el del nuevo.
+       *
+       * Antes eran dos registros que no se hablaban, y la pantalla de Pastoreo informaba LIBRES
+       * potreros con animales adentro: se rotaron dos lotes al «Potrero Norte» —31 cabezas— y la
+       * ocupación seguía diciendo que estaban todos vacíos. Dos respuestas a «¿qué lote está en el
+       * potrero X?», y la que se mira para decidir la rotación era la equivocada.
+       *
+       * Se escribe desde acá y no llamando al módulo de Pastoreo porque ese módulo ya depende de
+       * éste —la entrada manual mueve el lote— y llamarnos mutuamente sería un ciclo. `grazing_records`
+       * tiene dos clases de dato: CUÁNDO estuvo cada lote, que es consecuencia de dónde está y lo
+       * escribe la rotación, y las mediciones de forraje, que las carga Pastoreo encima.
+       *
+       * La fecha es la de la FINCA: una rotación de las 21:00 no pertenece al día siguiente.
+       */
+      const hoy = await this.db.today(q);
+      await q.query(
+        `UPDATE grazing_records SET exit_date = $3, updated_at = now()
+          WHERE tenant_id = $1 AND lot_id = $2 AND exit_date IS NULL AND deleted_at IS NULL`,
+        [t, body.lot_id, hoy],
+      );
+      await q.query(
+        `INSERT INTO grazing_records (tenant_id, paddock_id, lot_id, entry_date, created_by) VALUES ($1,$2,$3,$4,$5)`,
+        [t, paddockId, body.lot_id, hoy, this.db.user],
+      );
 
       return { moved: animals.length, lot: lot.name, from: lot.from_name ?? null, to: paddock.name };
     });
@@ -265,8 +345,18 @@ export class LandService {
   }
 
   /**
-   * Divide un lote en dos: crea un lote nuevo y mueve los animales indicados (subconjunto del origen).
-   * Todo en UNA tx: si el movimiento falla, el lote nuevo no queda huérfano. Reusa recordMovement.
+   * Divide un lote en dos: crea un lote nuevo y mueve ahí los animales indicados.
+   *
+   * **Los animales tienen que ser DE ESTE LOTE.** No lo eran: la función recibía una lista de ids y
+   * se los pasaba a `recordMovement` sin mirar de dónde salían, así que «dividir el lote A» podía
+   * sacar animales del lote B. Comprobado contra la app: una división de «Rodeo Cría 1» se llevó un
+   * animal de «Recría 2026», y el historial lo registró como una división normal. El comentario que
+   * estaba acá ya decía «(subconjunto del origen)» — describía la regla, y nadie la aplicaba.
+   *
+   * Se rechaza la operación ENTERA si alguno no pertenece, en vez de filtrar y mover el resto: la
+   * lista sale de una pantalla que mostraba este lote, así que un id ajeno significa que lo que el
+   * productor está mirando ya no es lo que hay. Mover «los que sí» dejaría una división a medias que
+   * nadie pidió y que no se ve.
    */
   async splitLot(fromLotId: string, body: { name?: unknown; purpose?: unknown; animal_ids?: unknown; reason?: string }, movementId: string) {
     let input;
@@ -276,11 +366,69 @@ export class LandService {
       if (e instanceof InvalidLotError) throw new BadRequestException({ code: 'lot.invalid', title: e.reason });
       throw e;
     }
-    const animalIds = Array.isArray(body?.animal_ids) ? (body.animal_ids as string[]) : [];
+    // Sin repetidos: el mismo animal dos veces en la lista no puede contar dos veces al comparar
+    // contra los que de verdad están en el lote.
+    const animalIds = Array.isArray(body?.animal_ids) ? [...new Set(body.animal_ids as string[])] : [];
     if (!animalIds.length) throw new BadRequestException({ code: 'lot.no_animals', title: 'Elegí al menos un animal para el nuevo lote' });
+
     return this.db.tx(async (q) => {
-      const src = await q.one<{ farm_id: string }>(`SELECT farm_id FROM lots WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, [fromLotId, this.db.tenant]);
+      // `FOR UPDATE` como en fusionar y mover-todo: serializa dos divisiones del mismo lote. Sin el
+      // lock, las dos comprueban la pertenencia contra el mismo estado y la segunda vuelve a mover
+      // animales que la primera ya sacó.
+      const src = await q.one<{ farm_id: string }>(
+        `SELECT farm_id FROM lots WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL FOR UPDATE`,
+        [fromLotId, this.db.tenant],
+      );
       if (!src) throw new NotFoundException({ code: 'lot.not_found', title: 'Lote no encontrado' });
+
+      /*
+       * REINTENTO: si esta misma operación ya se hizo, se devuelve el lote que creó.
+       *
+       * El `Idempotency-Key` protegía el movimiento pero no la creación del lote: `recordMovement`
+       * deduplicaba por `movement_id` mientras el `INSERT INTO lots` corría igual, así que un doble
+       * envío —un toque repetido, una reconexión en el campo— dejaba DOS lotes, el segundo vacío.
+       * Comprobado: dos llamadas con la misma clave devolvieron `moved: 1` y `moved: 0`, y quedaron
+       * los dos lotes en la lista.
+       */
+      const yaHecho = await q.one<{ to_lot_id: string; n: number }>(
+        `SELECT to_lot_id, count(*)::int AS n FROM animal_movements
+          WHERE tenant_id=$1 AND movement_id=$2 AND to_lot_id IS NOT NULL AND deleted_at IS NULL
+          GROUP BY to_lot_id LIMIT 1`,
+        [this.db.tenant, movementId],
+      );
+      if (yaHecho) {
+        const lot = await q.one<{ id: string; name: string }>(`SELECT id, name FROM lots WHERE id=$1 AND tenant_id=$2`, [yaHecho.to_lot_id, this.db.tenant]);
+        return { new_lot_id: yaHecho.to_lot_id, name: lot?.name ?? null, moved: yaHecho.n, already: true };
+      }
+
+      // Los que DE VERDAD están en este lote. Mismo criterio que mover-todo y fusionar: activos y no
+      // borrados — mover un animal muerto a un lote nuevo no significa nada.
+      const enElLote = await q.query<{ id: string }>(
+        `SELECT id FROM animals WHERE current_lot_id=$1 AND tenant_id=$2 AND status='active' AND deleted_at IS NULL AND id = ANY($3::uuid[])`,
+        [fromLotId, this.db.tenant, animalIds],
+      );
+      if (enElLote.length !== animalIds.length) {
+        // El texto lo lee el productor parado en el corral: se escribe como se habla, y por eso
+        // distingue uno de varios y «ninguno» de «algunos». «1 de los 1 animales ya no están» es la
+        // clase de frase que hace dudar de si el sistema entendió lo que se le pidió.
+        const faltan = animalIds.length - enElLote.length;
+        const total = animalIds.length;
+        const detalle =
+          total === 1
+            ? 'El animal elegido ya no está en este lote'
+            : faltan === total
+              ? `Ninguno de los ${total} animales elegidos está en este lote`
+              : `${faltan} de los ${total} animales elegidos ${faltan === 1 ? 'ya no está' : 'ya no están'} en este lote`;
+        throw new ConflictException({
+          code: 'lot.animals_not_in_lot',
+          title: `${detalle}. Actualizá la lista y volvé a intentar.`,
+        });
+      }
+
+      // La división es la SEGUNDA puerta que crea un lote, y el nombre lo pone el productor igual que
+      // en el alta: sin esto, dividir «Rodeo Cría 1» en otro «Rodeo Cría 1» pasaba sin queja.
+      await assertUniqueName(this.db, 'lots', input.name, null, q);
+
       const newLot = await q.one<{ id: string; name: string }>(
         `INSERT INTO lots (tenant_id, farm_id, name, purpose, created_by) VALUES ($1,$2,$3,$4,$5) RETURNING id, name`,
         [this.db.tenant, src.farm_id, input.name, input.purpose, this.db.user],

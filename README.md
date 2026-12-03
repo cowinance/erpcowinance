@@ -53,7 +53,7 @@ valores de desarrollo el arranque avisa exactamente qué queda roto.
 apps/api            api-core — monolito modular NestJS (identity, herd, health, repro, dashboard, sync)
 apps/web            Aplicación web Next.js con el design system "Cowinance UI"
 apps/mobile         App móvil offline-first (Expo / React Native + expo-router)
-packages/db         Modelo de datos canónico: DDL PostgreSQL de 140 tablas
+packages/db         Modelo de datos canónico: DDL PostgreSQL de 143 tablas
 packages/sync-core  Motor de sync: HLC, changesets, merge determinista + suite de simulación
 docs/               Especificación completa (14 documentos .docx)
 ```
@@ -86,6 +86,17 @@ baja el catálogo veterinario y las preñeces abiertas.
 La pantalla **Sincronización** del móvil muestra la cola pendiente con detalle legible (visible offline)
 y los conflictos del servidor en revisión con resolución de un toque; el resultado del sync avisa si un
 push generó conflictos.
+
+**El día de trabajo pertenece a la finca, no al teléfono.** La zona horaria de la organización viaja
+en el bootstrap y queda persistida, así que el dispositivo fecha con ella aun sin señal: un
+veterinario que carga desde otro país anota en el día de la finca. El retiro de carne se cuenta en
+días de calendario en esa zona — calculado en UTC salía corrido hacia ANTES, que es carne con
+residuos dada por habilitada. El servidor sigue siendo la autoridad y recalcula con la misma zona.
+
+La caravana se puede **leer con la cámara** (código de barras o QR) además de teclearse, siempre con
+una confirmación que muestra qué animal es antes de aplicar nada. La ficha del animal guarda **fotos**
+contra el módulo `media`, y la pestaña **Potreros** dibuja el mapa esquemático de la finca —el mismo
+lienzo que el editor de la web— coloreado por carga animal relativa al propio campo.
 
 ## Motor de sincronización
 
@@ -129,6 +140,12 @@ cache de Next dev corrompido: `npm run clean:web` y reiniciar. No es un error de
 
 ## Despliegue con Docker
 
+> **¿Un servidor de verdad, con HTTPS?** Lo de acá abajo levanta el stack en local, sin TLS. Para
+> un entorno al que pueda llegar un teléfono —que es lo que hace falta para probar la app móvil—
+> está [docs/despliegue-staging.md](docs/despliegue-staging.md): el mismo stack más un proxy con
+> certificado automático. Android bloquea HTTP sin cifrar en las compilaciones de release, así que
+> ahí el TLS no es opcional.
+
 Stack completo (PostgreSQL 17 + PostGIS · api-core · web) con las mismas imágenes que irían a un
 servidor:
 
@@ -161,11 +178,17 @@ Tres decisiones que no son de forma:
 - **El esquema se aplica solo, y una vez.** Al arrancar, la API carga el DDL canónico si la base
   está vacía y después aplica las migraciones pendientes de
   [`packages/db/migrations/`](packages/db/migrations/), registrándolas en `schema_migrations`.
-- **`NEXT_PUBLIC_API_URL` se hornea en la imagen de la web.** Next la inlinea en el bundle durante
-  el build: es un `--build-arg`, no una variable de runtime. Una imagen por entorno. Reconstruir sin
-  pasarla deja la URL en el default de desarrollo, y por eso la web **comprueba al arrancar que
-  llega a la API y se apaga si no** (`apps/web/src/instrumentation.ts`): el fallo aparecía recién
-  cuando alguien intentaba registrarse.
+- **La web llega a la API por `API_INTERNAL_URL`, que se lee AL ARRANCAR.** Solo la usa el servidor
+  de Next (proxy `/api/cw`, middleware, Server Components); el navegador siempre habla con
+  `/api/cw`, del mismo origen. Cambiarla es editar el entorno y reiniciar — la misma imagen sirve
+  para todos los entornos.
+  `NEXT_PUBLIC_API_URL` sigue funcionando como respaldo, pero Next la **inlinea en el build**: exige
+  reconstruir, y el valor termina dentro del JavaScript que se le manda al navegador. Reconstruir
+  sin pasarla dejaba la URL en el default de desarrollo, y por eso la web **comprueba al arrancar
+  que llega a la API y se apaga si no** (`apps/web/src/instrumentation.ts`): el fallo aparecía
+  recién cuando alguien intentaba registrarse.
+  Si la web y la API comparten host, la URL tiene que ser el **bucle local**: apuntarla al dominio
+  público hace que Next salga a internet y vuelva por el proxy para hablar consigo mismo.
 
 Para un despliegue de verdad hay que configurar además estos valores; con los defaults de
 desarrollo el arranque avisa exactamente qué queda roto:
@@ -173,9 +196,15 @@ desarrollo el arranque avisa exactamente qué queda roto:
 | Variable | Default | Qué pasa si se deja así en producción |
 |---|---|---|
 | `STORAGE_DRIVER` | `local` | Las fotos y documentos van al disco del contenedor: se pierden en el próximo deploy y no los ve otra instancia. Con `s3` (AWS, Cloudflare R2, MinIO, Backblaze B2) viven fuera del proceso. |
+
+> **Sobre `local` en Docker.** Hasta el 12-11 la subida de archivos con el driver `local` devolvía
+> **500** dentro del contenedor: `/app` es de root, el proceso corre como `node` y la carpeta
+> `.data/uploads` no existía, así que el primer `mkdir` moría con `EACCES`. El Dockerfile ahora la
+> crea con dueño. Lo que sigue en pie es la limitación de siempre: con `local` los archivos viven
+> en el contenedor y se pierden en el próximo deploy.
 | `EMAIL_PROVIDER` | `log` | El correo se **imprime**: la verificación de email y el reset de contraseña no le llegan al usuario. Con `smtp` se envía de verdad, contra cualquier proveedor. |
 | `APP_BASE_URL` | `http://localhost:3000` | El correo sale, pero el **enlace** apunta a localhost: no funciona en el teléfono de quien lo recibe. Es el más difícil de diagnosticar, porque el mail llegó. |
-| `NEXT_PUBLIC_API_URL` | `http://localhost:3001/v1` | La web no llega a la API. **Se INLINEA al construir la imagen**, no se lee en runtime: reconstruir sin pasarla la deja apuntando a localhost. Desde el contenedor web el host es el nombre del servicio (`api`), no `localhost`. Con este default la web **no arranca** (guardia de arranque). |
+| `API_INTERNAL_URL` | `http://localhost:3001/v1` | La web no llega a la API. Se lee **al arrancar** (no se inlinea): corregirla es reiniciar, sin reconstruir. Desde el contenedor web el host es el nombre del servicio (`api`), no `localhost`; con web y API en el mismo host, `127.0.0.1`. Con este default la web **no arranca** (guardia de arranque). |
 
 **«No me llega el email de verificación».** Casi siempre es una de esas dos. Con `EMAIL_PROVIDER=log`
 el mensaje queda en el log de la API (`docker compose logs api`) y nunca sale; el dashboard lo dice
@@ -311,7 +340,8 @@ mínimas**. Es lo que hace que la RLS se ejerza de verdad — con un superusuari
 | `EMAIL_PROVIDER` | API | Adaptador de email (puerto `EmailSender`, ADR-0011) | `log` (imprime el email al log) — **solo desarrollo**. `smtp` envía de verdad (SES, Postmark, Mailgun, Resend, Gmail o relay propio): pide `SMTP_HOST` y `SMTP_FROM` |
 | `STORAGE_DRIVER` | API | Adaptador de archivos (puerto `FileStorage`) | `local` (disco del proceso, `.data/uploads`) — **solo desarrollo**. `s3` para cualquier almacén compatible (AWS, R2, MinIO, B2): pide `S3_ENDPOINT`, `S3_BUCKET` y las credenciales |
 | `APP_BASE_URL` | API | Base del front para armar los **enlaces de email** (verificación/reset) | `http://localhost:3000` — apuntar a la web real en despliegue |
-| `NEXT_PUBLIC_API_URL` | Web | URL de la API que consume la web (se **inlinea en build** para componentes cliente) | `http://localhost:3001/v1` |
+| `API_INTERNAL_URL` | Web | Cómo llega el **servidor** de Next a la API (el navegador usa `/api/cw`, del mismo origen). Se lee en runtime | `http://localhost:3001/v1` |
+| `NEXT_PUBLIC_API_URL` | Web | Respaldo de la anterior, para despliegues que ya la pasan. Se **inlinea en build**: cambiarla exige reconstruir | `http://localhost:3001/v1` |
 | `EXPO_PUBLIC_WEB_URL` | Móvil | Base pública de la web para el botón "Abrir Cowinance web" del estado vacío del hato (ADR-0012) | **sin default**: si falta, la UI muestra instrucciones en texto **sin** hardcodear dominios y **sin** botón |
 | `JWT_SECRET` | API | Clave HMAC de los JWT (access, refresh, tokens de archivo) | dev: clave pública de desarrollo. **Producción: obligatoria** — el proceso NO arranca sin ella, ni con la de desarrollo, ni con menos de 32 caracteres (`openssl rand -base64 48`) |
 | `CORS_ORIGINS` | API | Orígenes permitidos, separados por comas | dev: refleja el origen. Producción sin lista: **CORS deshabilitado** (móvil y render server-side siguen funcionando: no son navegadores con origen) |
@@ -444,8 +474,14 @@ npm run e2e:web
 - **DB y log temporales** viven en `os.tmpdir()/cowinance-web-e2e/` (**fuera del repo**) y se **borran** en el
   teardown, aun si un test falla. El helper de emails lee ese log (no hay buzón en la app).
 - **Ejecución serial** (`workers: 1`): los cinco escenarios comparten una API, un log y una base PGlite.
-- Comando de CI (deuda inmediata; el repo no tiene workflow todavía): `npx playwright install --with-deps
-  chromium && npm run e2e:web`. `audit:arch` **no** arranca Playwright — el gate E2E es explícito y separado.
+- **Corre en CI** (`.github/workflows/ci.yml`, job «E2E web»): `npx playwright install --with-deps chromium
+  && npm run e2e:web`, 43 tests. `audit:arch` **no** arranca Playwright — el gate E2E es explícito y separado.
+
+El workflow tiene cinco jobs: **Gates** (tokens · typecheck · tests · ciclos · build + la matriz de
+permisos), **Gates en Windows** (portabilidad: el separador de rutas rompía filtros en silencio),
+**Aislamiento multi-tenant** contra PostgreSQL real con un rol sin privilegios, **E2E web**, y
+**Backup y restore** (ensayo completo). `release.yml` construye las imágenes, prueba el stack real y
+publica en GHCR por SHA.
 
 ## API (extracto)
 
@@ -471,22 +507,33 @@ se propagan por pull a dispositivos vía **changesets de origen servidor** ([ADR
 - **Login con JWT** (access 15 min + refresh 7 días con **rotación y detección de reuso**): el emisor dev
   vive en la API con el mismo shape de claims que un IdP OIDC (en producción se reemplaza por
   Keycloak/Auth0 cambiando solo la clave de verificación del interceptor).
-- **RLS activa y forzada** en 24 tablas de dominio: cada request corre en una transacción con
-  `SET LOCAL app.tenant_id`; sin contexto, cero filas. Verificado con dos tenants
-  (`cowinance@gmail.com / cowinance` — Grupo La Esperanza; `maria@elombu.com / ombu1234` — El Ombú):
-  cada uno ve solo su hato y el acceso cruzado por id devuelve 404.
-- E2E: `node apps/api/scripts/auth-e2e.mjs` (15 checks).
+- **RLS activa y forzada** en 142 tablas de dominio (`apps/api/src/db/rls.ts` es la fuente única):
+  cada request corre en una transacción con `SET LOCAL app.tenant_id`; sin contexto, cero filas.
+  Verificado con dos tenants (`cowinance@gmail.com / cowinance` — Grupo La Esperanza;
+  `maria@elsaman.com / saman1234` — El Samán): cada uno ve solo su hato y el acceso cruzado por id
+  devuelve 404. En CI se verifica contra **PostgreSQL real con un rol sin privilegios**
+  (`npm run verify:rls`), porque `FORCE ROW LEVEL SECURITY` no aplica al dueño de la tabla y un
+  superusuario pasaría el test sin que la política exista.
+- **Permisos por capacidad**: 31 capacidades y 6 roles, resueltos por prefijo de ruta (69 reglas) y
+  aplicados **deny-by-default** por un interceptor global. Un prefijo sin regla es un error de
+  configuración que levanta el test de cobertura, no un permiso concedido. El mismo criterio
+  gobierna el canal de sincronización y lo que la interfaz ofrece.
+- E2E: `node apps/api/scripts/auth-e2e.mjs` (15 checks) · `npm run verify:permisos` comprueba contra
+  la API levantada que la matriz **se aplica de verdad**, rol por rol.
 
 ## Limitaciones conocidas (entorno dev)
 
 - **Emisor de tokens embebido**: sin MFA/passkeys ni SSO SAML; llegan al integrar el IdP externo.
-- **RBAC superficial**: el rol viaja en el token pero no restringe endpoints todavía (ABAC/Cedar pendiente).
-- **`Idempotency-Key` en REST**: se acepta la cabecera pero el dedupe solo está implementado en el canal
-  de sincronización (device + seq); en REST es un no-op por ahora.
-- **Fechas en UTC**: los cálculos de retiro/parto usan fechas ISO UTC; la presentación por zona horaria
-  del establecimiento queda pendiente.
+- **`Idempotency-Key` en REST**: lo honran las rutas donde un doble-submit duplica un hecho de
+  dominio —movimientos de hacienda, sanidad, reproducción—, usando la clave como identidad de la
+  entidad creada. En el resto de los POST sigue siendo un no-op: se acepta la cabecera y no se
+  deduplica.
 - **Suscripciones parciales**: el bootstrap baja el tenant completo; el filtrado por fincas asignadas al
   dispositivo queda pendiente.
+- **Fotos sin cola offline**: el motor de sincronización mueve filas y eventos, no archivos. Las fotos
+  del animal se suben en el momento; sin señal no quedan encoladas (la app lo avisa antes de sacarlas).
+- **Sin reporte remoto de fallos**: el móvil registra los últimos diez fallos de render en el
+  dispositivo y los muestra en su pantalla de Sincronización, pero no los manda a ningún servicio.
 
 ## Próximos pasos (según roadmap)
 

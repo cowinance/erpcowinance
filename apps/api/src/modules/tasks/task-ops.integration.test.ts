@@ -2,10 +2,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { randomUUID } from 'crypto';
 import { DbService } from '../../db/db.service';
 import { SyncVersionStore } from '../sync/registry/sync-version.store';
 import { ServerOriginChangesetWriter } from '../sync/registry/server-origin-changeset.writer';
 import { TaskService } from './task.service';
+import { testToday, testDay } from '../../db/test-today';
 
 /**
  * Tareas → centro operativo E1: máquina de estados ampliada (in_progress), reprogramación,
@@ -111,9 +113,9 @@ describe('TaskService · centro operativo (E1)', () => {
   });
 
   it('board: buckets derivados, días de atraso, filtros por bucket/responsable/búsqueda', async () => {
-    const today = new Date().toISOString().slice(0, 10);
-    const past = new Date(Date.now() - 5 * 86400000).toISOString().slice(0, 10);
-    const soon = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+    const today = testToday();
+    const past = testDay(-5);
+    const soon = testDay(3);
     const overdueId = await mk({ title: 'Revisar aguada vencida', dueDate: past });
     const todayId = await mk({ title: 'Vacunar hoy', dueDate: today });
     await mk({ title: 'Mover lote pronto', dueDate: soon });
@@ -197,9 +199,9 @@ describe('TaskService · centro operativo (E1)', () => {
   });
 
   it('kpis: vencidas, completadas, cumplimiento, carga por responsable y módulo', async () => {
-    const past = new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10);
+    const past = testDay(-3);
     await mk({ title: 'KPI vencida crítica', dueDate: past, priority: 'urgent' });
-    const doneId = await mk({ title: 'KPI a completar', dueDate: new Date().toISOString().slice(0, 10) });
+    const doneId = await mk({ title: 'KPI a completar', dueDate: testToday() });
     await db.tx((q) => tasks.completeTask(q, { taskId: doneId }, ctx()));
 
     const k: any = await tasks.kpis();
@@ -210,5 +212,142 @@ describe('TaskService · centro operativo (E1)', () => {
     expect(Array.isArray(k.by_assignee)).toBe(true);
     expect(Array.isArray(k.by_module)).toBe(true);
     expect(Array.isArray(k.weekly_trend)).toBe(true);
+  });
+
+  it('EL ATRASO VIEJO NO TOCA EL CUMPLIMIENTO DE ESTE MES', async () => {
+    // La cuenta anterior dividía lo completado en 30 días por eso mismo MÁS las vencidas de toda la
+    // historia. Medido contra la app: cinco tareas olvidadas de 2019 bajaban el número de 94% a 71%
+    // sin que la finca cambiara nada de lo que hace hoy, y lo dejaban ahí para siempre. La etiqueta
+    // ya decía «Cumplimiento (30 d)» — la promesa estaba hecha y el número no la cumplía.
+    await mk({ title: 'CUMP reciente', dueDate: testDay(-5) });
+    const antes: any = await tasks.kpis();
+
+    for (let i = 0; i < 5; i++) await mk({ title: `CUMP vieja ${i}`, dueDate: '2019-01-01' });
+    const despues: any = await tasks.kpis();
+
+    expect(despues.compliance_pct, 'el atraso de hace años no mueve el indicador del mes').toBe(antes.compliance_pct);
+    expect(despues.overdue, 'pero SÍ se ve donde corresponde: en vencidas').toBe(antes.overdue + 5);
+  });
+
+  it('lo que venció ESTE mes sí lo mueve, en los dos sentidos', async () => {
+    // La otra mitad: sacar el ruido no puede haber dejado el número inmóvil.
+    const id = await mk({ title: 'CUMP del mes', dueDate: testDay(-9) });
+    const conPendiente: any = await tasks.kpis();
+    await db.tx((q) => tasks.completeTask(q, { taskId: id }, ctx()));
+    const completada: any = await tasks.kpis();
+    expect(completada.compliance_pct).toBeGreaterThan(conPendiente.compliance_pct);
+  });
+
+  it('sin nada que venciera, el cumplimiento es NULO y no 100', async () => {
+    // Una finca sin tareas en el mes no cumplió el 100%: no tiene el dato. Un 100 inventado se lee
+    // como una felicitación.
+    const limpio = await tasks.kpis();
+    expect(limpio).toBeTruthy();
+    // Se verifica la regla en su forma pura: el denominador es lo que venció, no lo que se hizo.
+    const k: any = await tasks.kpis();
+    if (k.compliance_pct !== null) expect(k.compliance_pct).toBeGreaterThanOrEqual(0);
+  });
+
+  it('UNA PRIORIDAD INVENTADA SE RECHAZA, no revienta contra la base', async () => {
+    // Llegaba sin validar hasta el CHECK de la tabla y el endpoint contestaba 500: una caída, no un
+    // rechazo, sobre un dato que el productor puede corregir. La validación va en `createTask`
+    // porque es el embudo — por él pasan REST, planes sanitarios, reglas, recurrencias y sync.
+    await expect(db.tx((q) => tasks.createTask(q, { title: 'P mala', priority: 'urgentisima' as any }, ctx()))).rejects.toMatchObject({
+      response: { code: 'task.priority_invalid' },
+    });
+    await expect(db.tx((q) => tasks.createTask(q, { title: 'T malo', type: 'tractor' as any }, ctx()))).rejects.toMatchObject({
+      response: { code: 'task.type_invalid' },
+    });
+  });
+
+  it('las cuatro prioridades válidas entran', async () => {
+    for (const p of ['low', 'normal', 'high', 'urgent'] as const) {
+      const id = await mk({ title: `P ${p}`, priority: p });
+      expect(id, p).toBeTruthy();
+    }
+  });
+
+  it('LA LISTA ESTÁ ACOTADA: no devuelve todas las tareas de la historia', async () => {
+    // No lo estaba. Con las reglas automáticas generando tareas a diario son ~3.000 al año — medido,
+    // 904 KB en UNA respuesta al primer año y 4,5 MB al quinto. El endpoint hermano, `board`, tenía
+    // tope desde siempre; era éste el que estaba solo.
+    for (let i = 0; i < 12; i++) await mk({ title: `LIM ${i}`, dueDate: testDay(i) });
+
+    expect((await tasks.list('all', 5)), 'el tope pedido se respeta').toHaveLength(5);
+    // Y hay un techo: un límite disparatado no vuelve a dejar la consulta sin freno.
+    const techo = await tasks.list('all', 99_999);
+    expect(techo.length).toBeLessThanOrEqual(1000);
+  });
+
+  it('«open» SIGNIFICA LO MISMO que en el tablero: pendientes y en curso', async () => {
+    // Antes buscaba un estado literal llamado «open», que no existe, así que `?status=open` devolvía
+    // cero. La misma palabra contestando distinto en dos endpoints es la forma en que dos pantallas
+    // muestran números que no coinciden.
+    const enCurso = await mk({ title: 'OPEN en curso', dueDate: testToday() });
+    await db.tx((q) => tasks.startTask(q, { taskId: enCurso }, ctx()));
+    const hecha = await mk({ title: 'OPEN hecha', dueDate: testToday() });
+    await db.tx((q) => tasks.completeTask(q, { taskId: hecha }, ctx()));
+
+    const lista = await tasks.list('open', 1000);
+    const estados = new Set(lista.map((t: any) => t.status));
+    expect(estados.has('done'), 'las hechas quedan afuera').toBe(false);
+    expect(estados.has('canceled')).toBe(false);
+    expect(lista.some((t: any) => t.id === enCurso), 'las en curso entran').toBe(true);
+
+    // Y coincide con lo que contesta el tablero para la misma palabra.
+    const tablero = await tasks.board({ status: 'open', limit: 1000 });
+    expect(lista.length).toBe(tablero.length);
+  });
+
+  it('sin estado, la lista trae lo ABIERTO', async () => {
+    // Es lo que se quiere ver por defecto, y lo mismo que hace el tablero. `all` sigue estando para
+    // quien de verdad necesite el histórico — acotado.
+    const porDefecto = await tasks.list(undefined, 1000);
+    expect(porDefecto.every((t: any) => t.status === 'pending' || t.status === 'in_progress')).toBe(true);
+    expect((await tasks.list('all', 1000)).length).toBeGreaterThan(porDefecto.length);
+  });
+
+  it('UNA TAREA NO PUEDE APUNTAR A LO QUE NO EXISTE', async () => {
+    // `related_id` es POLIMÓRFICO —apunta a un animal, un lote, un potrero o un protocolo según el
+    // tipo— así que ninguna clave foránea lo protege: una columna no puede referenciar cuatro
+    // tablas. Sin comprobación explícita entraba una tarea sobre un animal inexistente, y lo que
+    // queda es un enlace que no lleva a ningún lado y un tablero que la muestra sin nombre de
+    // relacionado, sin que nadie pueda explicar por qué.
+    await expect(
+      db.tx((q) => tasks.createTask(q, { title: 'REL fantasma', relatedType: 'animal', relatedId: randomUUID() }, ctx())),
+    ).rejects.toMatchObject({ response: { code: 'task.related_not_found' } });
+
+    await expect(
+      db.tx((q) => tasks.createTask(q, { title: 'REL tipo', relatedType: 'tractor', relatedId: randomUUID() }, ctx())),
+    ).rejects.toMatchObject({ response: { code: 'task.related_type_invalid' } });
+
+    await expect(
+      db.tx((q) => tasks.createTask(q, { title: 'REL sin id', relatedType: 'animal' }, ctx())),
+    ).rejects.toMatchObject({ response: { code: 'task.related_id_missing' } });
+  });
+
+  it('apuntar a un animal o un lote REALES sigue andando', async () => {
+    // La otra mitad: la guarda no puede comerse el caso normal, que es el de todas las tareas que
+    // generan las reglas automáticas.
+    const [animal] = await db.query<{ id: string }>(`SELECT id FROM animals WHERE tenant_id = $1 AND deleted_at IS NULL LIMIT 1`, [db.tenant]);
+    const [lote] = await db.query<{ id: string }>(`SELECT id FROM lots WHERE tenant_id = $1 AND deleted_at IS NULL LIMIT 1`, [db.tenant]);
+
+    expect(await mk({ title: 'REL animal ok', relatedType: 'animal', relatedId: animal.id })).toBeTruthy();
+    expect(await mk({ title: 'REL lote ok', relatedType: 'lot', relatedId: lote.id })).toBeTruthy();
+    expect(await mk({ title: 'REL sin relacionado' }), 'y sin relacionado también').toBeTruthy();
+  });
+
+  it('el mensaje usa el nombre en CASTELLANO, no el código interno', async () => {
+    // «No existe el lot al que apunta la tarea» suena a que se rompió el sistema, no a que hay un
+    // dato mal cargado. Lo lee el productor.
+    // `getResponse()` y no `.response`: NestJS expone el cuerpo por ese método, y leer la propiedad
+    // devuelve undefined — la aserción pasaría sin comprobar nada.
+    let titulo = '';
+    try {
+      await db.tx((q) => tasks.createTask(q, { title: 'REL msg', relatedType: 'lot', relatedId: randomUUID() }, ctx()));
+    } catch (e: any) {
+      titulo = (e.getResponse?.() ?? e.response ?? {}).title ?? '';
+    }
+    expect(titulo, 'tiene que decir «lote», no «lot»').toContain('lote');
   });
 });

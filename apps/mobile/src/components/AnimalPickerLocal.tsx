@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSync, AnimalRow } from '@/sync/SyncContext';
-import { T } from '@/theme';
+import { useStyles, useTheme, type Theme } from '@/useTheme';
 
 /** Selector de animal por caravana contra la base LOCAL (funciona sin señal). */
 export function AnimalPickerLocal({
@@ -15,6 +15,8 @@ export function AnimalPickerLocal({
   onlyFemales?: boolean;
 }) {
   const sync = useSync();
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
   const [tag, setTag] = useState('');
   const [error, setError] = useState('');
 
@@ -37,7 +39,7 @@ export function AnimalPickerLocal({
           {animal.last_weight_kg ? ` · ${Math.round(animal.last_weight_kg)} kg` : ''}
         </Text>
         <Ionicons name="checkmark-circle" size={18} color={T.success} />
-        <Pressable onPress={() => onSelect(null)} hitSlop={8}>
+        <Pressable accessibilityRole="button" onPress={() => onSelect(null)} hitSlop={8}>
           <Ionicons name="close" size={18} color={T.ink3} />
         </Pressable>
       </View>
@@ -56,7 +58,7 @@ export function AnimalPickerLocal({
           keyboardType="number-pad"
           style={styles.input}
         />
-        <Pressable onPress={lookup} disabled={!tag.trim()} style={[styles.searchBtn, !tag.trim() && { opacity: 0.4 }]}>
+        <Pressable accessibilityRole="button" onPress={lookup} disabled={!tag.trim()} style={[styles.searchBtn, !tag.trim() && { opacity: 0.4 }]}>
           <Text style={{ fontSize: T.type.body, fontWeight: '600', color: T.ink }}>Buscar</Text>
         </Pressable>
       </View>
@@ -65,10 +67,12 @@ export function AnimalPickerLocal({
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (T: Theme) =>
+  StyleSheet.create({
   input: {
     flex: 1,
-    height: 44,
+    minHeight: T.control.base,
+    paddingVertical: T.control.padY,
     borderWidth: 1,
     borderColor: T.borderStrong,
     borderRadius: T.radiusSm,
@@ -79,7 +83,8 @@ const styles = StyleSheet.create({
     backgroundColor: T.surface,
   },
   searchBtn: {
-    height: 44,
+    minHeight: T.control.base,
+    paddingVertical: T.control.padY,
     paddingHorizontal: 14,
     borderWidth: 1,
     borderColor: T.borderStrong,

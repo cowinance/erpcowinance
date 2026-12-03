@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { apiErrorTitle } from './api';
+import { DEV_API_URL, apiErrorTitle, fileUrl, resolveDirectApiUrl } from './api';
 
 /**
  * El motivo de error que ve el usuario.
@@ -46,5 +46,72 @@ describe('motivo de error de la API', () => {
     expect(apiErrorTitle('texto suelto', 'Error')).toBe('Error');
     expect(apiErrorTitle([1, 2, 3], 'Error')).toBe('Error');
     expect(apiErrorTitle(42, 'Error')).toBe('Error');
+  });
+});
+
+/**
+ * Precedencia de la URL interna de la API.
+ *
+ * El bug que cubre ya ocurrió dos veces: `NEXT_PUBLIC_API_URL` se INLINEA en el build, así que
+ * reconstruir sin pasarla dejó la web apuntando a `localhost` y rompió el registro en producción.
+ * `API_INTERNAL_URL` se lee en runtime; este test fija cuál gana y que el respaldo siga vivo para
+ * los despliegues que todavía hornean la vieja.
+ */
+describe('URL interna de la API', () => {
+  it('la interna (runtime) le gana a la pública (horneada en el build)', () => {
+    expect(resolveDirectApiUrl('http://127.0.0.1:3001/v1', 'https://app.cowinance.com/v1')).toBe(
+      'http://127.0.0.1:3001/v1',
+    );
+  });
+
+  it('sin la interna cae a la pública: no rompe los despliegues que ya la pasan', () => {
+    expect(resolveDirectApiUrl(undefined, 'https://app.cowinance.com/v1')).toBe('https://app.cowinance.com/v1');
+  });
+
+  it('sin ninguna, el default de desarrollo', () => {
+    expect(resolveDirectApiUrl(undefined, undefined)).toBe(DEV_API_URL);
+  });
+
+  // Una variable declarada vacía en el .env (`API_INTERNAL_URL=`) llega como cadena vacía, no como
+  // undefined. Si contara como valor, la web intentaría hablar con `` y fallaría sin decir por qué.
+  it('una variable vacía o con espacios NO cuenta como configurada', () => {
+    expect(resolveDirectApiUrl('', 'https://app.cowinance.com/v1')).toBe('https://app.cowinance.com/v1');
+    expect(resolveDirectApiUrl('   ', 'https://app.cowinance.com/v1')).toBe('https://app.cowinance.com/v1');
+    expect(resolveDirectApiUrl('', '')).toBe(DEV_API_URL);
+  });
+
+  it('recorta los espacios accidentales alrededor del valor', () => {
+    expect(resolveDirectApiUrl('  http://127.0.0.1:3001/v1  ')).toBe('http://127.0.0.1:3001/v1');
+  });
+});
+
+/**
+ * URL de archivo: SIEMPRE del mismo origen.
+ *
+ * El bug que cubre se veía como «la foto está pero en la ficha del animal sale rota». La ficha es
+ * un Server Component, así que `API_URL` resolvía ahí a la URL interna de la API y esa dirección
+ * quedaba escrita en el `src`; el listado y la galería, que son de cliente, resolvían a `/api/cw` y
+ * se veían bien. De ahí la confusión: la misma foto aparecía en un lado y no en el otro.
+ *
+ * En desarrollo pasaba desapercibido —`localhost:3001` es alcanzable desde el navegador— y se
+ * volvía permanente en producción al apuntar la URL interna al bucle local.
+ */
+describe('URL de archivo firmada', () => {
+  const ref = { file_id: 'abc-123', token: 'tok', mime: 'image/png' };
+
+  it('es del MISMO ORIGEN: nunca una URL absoluta a la API', () => {
+    const url = fileUrl(ref)!;
+    expect(url.startsWith('/api/cw/')).toBe(true);
+    // La aserción que importa: si vuelve a colarse un `http://…`, el navegador no llega.
+    expect(url).not.toMatch(/^https?:\/\//);
+  });
+
+  it('lleva el id y el token firmado', () => {
+    expect(fileUrl(ref)).toBe('/api/cw/files/abc-123/content?t=tok');
+  });
+
+  it('sin referencia devuelve null (para poder dibujar el marcador de «sin foto»)', () => {
+    expect(fileUrl(null)).toBeNull();
+    expect(fileUrl({ file_id: '', token: 't', mime: 'image/png' })).toBeNull();
   });
 });

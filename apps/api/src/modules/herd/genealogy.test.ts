@@ -5,16 +5,16 @@ import { AnimalWriteService } from './animal-write.service';
  * Unit PURO de `evaluateLink` (P2 P-d.1) — validación de vínculos genealógicos con
  * el contexto y los resultados de ciclos ya resueltos en lote (sin DB).
  */
-const svc = new AnimalWriteService(undefined as any, undefined as any, undefined as any);
+const svc = new AnimalWriteService(undefined as any, undefined as any, undefined as any, undefined as any);
 
 const CHILD = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
 const DAM = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
 const SIRE = 'ffffffff-ffff-ffff-ffff-ffffffffffff';
 const genCtx = new Map([
-  ['MADRE1', { animalId: DAM, sex: 'F' }],
-  ['PADRE1', { animalId: SIRE, sex: 'M' }],
-  ['MACHO', { animalId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', sex: 'M' }],
-  ['SELF', { animalId: CHILD, sex: 'F' }],
+  ['MADRE1', { animalId: DAM, sex: 'F', birthDate: null }],
+  ['PADRE1', { animalId: SIRE, sex: 'M', birthDate: null }],
+  ['MACHO', { animalId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', sex: 'M', birthDate: null }],
+  ['SELF', { animalId: CHILD, sex: 'F', birthDate: null }],
 ]);
 const noCycles = new Map<string, 'cycle' | 'cycle_check_limit' | 'ok'>();
 

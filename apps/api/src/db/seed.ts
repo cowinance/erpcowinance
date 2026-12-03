@@ -1,5 +1,7 @@
 import type { TxHandle } from './driver';
 import { hashPassword } from '../common/passwords';
+import { polygonAreaHa, metrosPorGradoLat, metrosPorGradoLon } from '@cowinance/domain';
+import { countryDefaults } from '../modules/identity/country-defaults';
 
 /** Lo único que el seed necesita de la base: correr consultas. Así sirve tanto sobre PGlite (dev)
  *  como sobre PostgreSQL real, sin acoplarse a un driver concreto. */
@@ -12,7 +14,7 @@ type Queryable = TxHandle;
  *   necesita (países, monedas, unidades, especies, razas, categorías, roles).
  *   Idempotente y siempre ejecutado — una finca que se registra self-service
  *   depende de que estos existan (p. ej. el rol `owner`).
- * - `seedDemo(db)`: la organización demo "Grupo La Esperanza" + "El Ombú" con
+ * - `seedDemo(db)`: la organización demo "Grupo La Esperanza" + "El Samán" con
  *   hato, pesajes, sanidad y reproducción. Solo se ejecuta bajo el flag
  *   `SEED_DEMO` (ON en dev, OFF en producción). Sin datos demo, el sistema
  *   arranca vacío y espera el registro real.
@@ -96,8 +98,48 @@ export async function bootstrapCatalogs(db: Queryable) {
   );
   await q(`INSERT INTO species (code, name, gestation_days) VALUES ('ovine','Ovino',150), ('equine','Equino',340), ('caprine','Caprino',150)`);
 
+  /*
+   * Razas bovinas del catálogo base.
+   *
+   * Estaba armado con razas ARGENTINAS —Angus, Hereford, Brangus, Braford, Holando— y esto lo carga
+   * `bootstrapCatalogs`, así que lo recibía TODA finca, no solo el demo. La app se usa en Venezuela:
+   * un productor de allá importaba su planilla y el sistema le rechazaba fila por fila las razas de
+   * su propio rodeo. Se descubrió auditando la importación, cuando Brahman, Nelore y Gyr —las tres
+   * más comunes del país— resultaron inexistentes.
+   *
+   * Se AGREGAN sin sacar las que estaban: un catálogo de más no molesta a nadie, y borrar razas de
+   * un catálogo que ya está desplegado rompería los animales que las tengan puestas.
+   *
+   * El `purpose` importa: en Venezuela el DOBLE PROPÓSITO es la forma dominante de producir —el
+   * mismo animal da leche y carne— y por eso varias van como `dual` y no forzadas a una u otra.
+   */
   await q(
     `INSERT INTO breeds (species_id, code, name, purpose) VALUES
+     -- Desarrolladas en Venezuela. La Carora nació en Carora, estado Lara, cruzando Pardo Suizo con
+     -- Criollo Limonero para tener una lechera que aguante el trópico; es de las principales del
+     -- país. El Limonero es la criolla del Zulia, y la madre de la Carora.
+     ($1,'carora','Carora','dairy'),
+     ($1,'criollo_limonero','Criollo Limonero','dairy'),
+     -- Cebuínas: la base del rodeo de carne en el trópico, porque resisten calor y garrapata.
+     ($1,'brahman','Brahman','beef'),
+     ($1,'nelore','Nelore','beef'),
+     ($1,'gyr','Gyr','dual'),
+     ($1,'guzerat','Guzerat','dual'),
+     ($1,'indubrasil','Indubrasil','beef'),
+     ($1,'sardo_negro','Sardo Negro','beef'),
+     -- Cruces de doble propósito, que es como produce la mayoría.
+     ($1,'girolando','Girolando','dual'),
+     ($1,'mestizo','Mestizo','dual'),
+     -- Europeas de leche. «Holstein» y no «Holando Argentino»: es el nombre que se usa allá.
+     ($1,'holstein','Holstein','dairy'),
+     ($1,'pardo_suizo','Pardo Suizo','dual'),
+     ($1,'jersey','Jersey','dairy'),
+     -- Carne, adaptadas al trópico.
+     ($1,'senepol','Senepol','beef'),
+     ($1,'romosinuano','Romosinuano','beef'),
+     ($1,'simmental','Simmental','dual'),
+     -- Las que ya estaban. Se conservan: hay fincas del Cono Sur y borrarlas dejaría animales
+     -- apuntando a una raza que ya no existe.
      ($1,'angus','Angus','beef'), ($1,'hereford','Hereford','beef'),
      ($1,'brangus','Brangus','beef'), ($1,'braford','Braford','beef'),
      ($1,'holando','Holando Argentino','dairy')`,
@@ -113,7 +155,11 @@ export async function bootstrapCatalogs(db: Queryable) {
   );
 
   // ── Diagnósticos base (tenant_id NULL: catálogo global; cada finca puede extenderlo) ──
-  // Se marcan como notificables las de denuncia obligatoria en Argentina (SENASA).
+  // Se marcan como notificables carbunclo, brucelosis, tuberculosis y aftosa. La autoridad que
+  // corresponde a este catálogo es el INSAI (la que ya declara `countries` para Venezuela); el
+  // comentario decía SENASA, de la etapa en que la demo era argentina. Las CUATRO son de denuncia
+  // obligatoria igual —están en la lista de la OMSA— así que cambia el nombre de la autoridad, no
+  // la lista. Si el productor quiere sumar alguna propia del llano, este es el lugar.
   await q(
     `INSERT INTO diagnoses (tenant_id, code, name, category, is_notifiable) VALUES
      (NULL,'neumonia','Neumonía','respiratoria',false),
@@ -150,11 +196,30 @@ export async function bootstrapCatalogs(db: Queryable) {
 }
 
 /**
- * Datos demo (organización "Grupo La Esperanza" + "El Ombú"). Depende de que
+ * Datos demo (organización "Grupo La Esperanza" + "El Samán"). Depende de que
  * `bootstrapCatalogs` ya haya corrido; resuelve por lookup las entidades base
  * que necesita (especie bovina, razas, categorías, rol owner) en vez de
  * recibirlas — así queda desacoplado del bootstrap. Solo corre bajo `SEED_DEMO`.
  */
+/**
+ * Las dos cuentas del seed demo, como FUENTE ÚNICA.
+ *
+ * Existen acá y no sueltas en cada consumidor por una razón concreta: el commit que volvió
+ * venezolana la finca de ejemplo renombró la segunda organización de «El Ombú» a «El Samán» y
+ * cambió su email y su contraseña, pero no tocó `scripts/verify-app-postgres.mjs`, que seguía
+ * autenticándose como `maria@elombu.com`. Ese login empezó a dar 401 y el job de aislamiento
+ * multi-tenant quedó en rojo tres semanas.
+ *
+ * Cualquier cosa que necesite entrar como el seed importa esto del `dist`; si mañana cambian, no
+ * hay una segunda copia que se olvide de cambiar.
+ */
+export const DEMO_ACCOUNTS = {
+  /** Grupo La Esperanza — la organización principal del demo. */
+  a: { email: 'cowinance@gmail.com', password: 'cowinance', org: 'Grupo La Esperanza' },
+  /** Fundo El Samán — la SEGUNDA organización, la que hace posible probar el aislamiento. */
+  b: { email: 'maria@elsaman.com', password: 'saman1234', org: 'Fundo El Samán' },
+} as const;
+
 export async function seedDemo(db: Queryable) {
   const q = async (sql: string, params?: unknown[]) => (await db.query(sql, params)).rows as any[];
 
@@ -167,33 +232,76 @@ export async function seedDemo(db: Queryable) {
   const [{ id: ownerRole }] = await q(`SELECT id FROM roles WHERE code = 'owner' AND tenant_id IS NULL`);
 
   // ── Identidad y organización ──────────────────────────────────────────
+  //
+  // La demo es VENEZOLANA, que es el país del producto: el vertical fiscal se construyó sobre el
+  // SENIAT y el RIF, y el negocio es en dólares. Estaba cargada como Argentina, y eso no era solo
+  // sabor equivocado — dejaba incoherencias vivas: ventas emitidas en USD adentro de una empresa
+  // cuya moneda funcional decía ARS, y un cliente con RIF venezolano en una empresa argentina.
+  //
+  // Los valores salen de `countryDefaults('VE')` y no se escriben a mano: es la misma fuente que usa
+  // el alta de un tenant real, así que la demo no puede quedar distinta de lo que produce el
+  // registro. Da USD (no bolívares, decisión del productor), `es-VE` y `America/Caracas`.
+  const ve = countryDefaults('VE');
   const [{ id: userId }] = await q(
-    `INSERT INTO users (email, full_name, locale, password_hash) VALUES ('cowinance@gmail.com','Jose Montilla','es-AR',$1) RETURNING id`,
-    [await hashPassword('cowinance')],
+    `INSERT INTO users (email, full_name, locale, password_hash) VALUES ($3,'Jose Montilla',$1,$2) RETURNING id`,
+    [ve.locale, await hashPassword(DEMO_ACCOUNTS.a.password), DEMO_ACCOUNTS.a.email],
   );
   const [{ id: org }] = await q(
     `INSERT INTO organizations (name, legal_name, country_code, default_currency, default_locale, timezone, created_by)
-     VALUES ('Grupo La Esperanza','Grupo La Esperanza S.A.','AR','ARS','es-AR','America/Argentina/Buenos_Aires',$1) RETURNING id`,
-    [userId],
+     VALUES ('Grupo La Esperanza','Grupo La Esperanza, C.A.','VE',$1,$2,$3,$4) RETURNING id`,
+    [ve.currency, ve.locale, ve.timezone, userId],
   );
   // RLS: a partir de acá, las inserciones con tenant_id necesitan el GUC
   await q(`SELECT set_config('app.tenant_id', $1, false)`, [org]);
   await q(`INSERT INTO user_role_assignments (tenant_id, user_id, role_id) VALUES ($1,$2,$3)`, [org, userId, ownerRole]);
+  // El RIF NO es decorativo: con el país en `VE` se le aplica el algoritmo del dígito verificador
+  // (`resolveFiscalId`) en toda alta que entre por la API, y de él sale la identidad del emisor en
+  // el comprobante fiscal. Antes había un CUIT, que con este país sería inválido. Los dígitos de
+  // todos los RIF de este archivo se calcularon con `isValidRif` del dominio, no a ojo.
+  // `tax_id_normalized` va escrito TAMBIÉN, y no es redundancia: es la columna sobre la que se apoya
+  // la unicidad del RIF —nunca sobre `tax_id`, porque `J-12345678-4` y `J123456784` pasarían como
+  // dos—. Como el seed inserta por SQL directo, no atraviesa `resolveFiscalId`, que es quien la
+  // llena en un alta real; sin esto la demo quedaba con la columna en NULL, o sea distinta de lo
+  // que produce el sistema y sin el guardarraíl de duplicados.
   const [{ id: company }] = await q(
-    `INSERT INTO companies (tenant_id, name, tax_id, country_code, functional_currency, created_by)
-     VALUES ($1,'La Esperanza S.A.','30-71234567-8','AR','ARS',$2) RETURNING id`,
-    [org, userId],
+    `INSERT INTO companies (tenant_id, name, tax_id, tax_id_normalized, country_code, functional_currency, created_by)
+     VALUES ($1,'La Esperanza, C.A.','J-12345678-4','J123456784','VE',$2,$3) RETURNING id`,
+    [org, ve.currency, userId],
   );
+  // «Hato» y no «Estancia»: es la palabra venezolana para el establecimiento ganadero.
+  //
+  // `official_code` queda en NULL A PROPÓSITO. El registro de explotaciones pecuarias lo lleva el
+  // INSAI —la autoridad que ya declara el catálogo de países— pero no tengo confirmado el formato
+  // real de ese número, e inventar uno con pinta de oficial es peor que no ponerlo: el productor lo
+  // leería como si fuera el suyo. Se completa cuando él lo diga.
   const [{ id: farm }] = await q(
     `INSERT INTO farms (tenant_id, company_id, name, official_code, total_area_ha, timezone, created_by)
-     VALUES ($1,$2,'Estancia La Esperanza','RENSPA 01.234.5.67890/01',850,'America/Argentina/Buenos_Aires',$3) RETURNING id`,
-    [org, company, userId],
+     VALUES ($1,$2,'Hato La Esperanza',NULL,850,$3,$4) RETURNING id`,
+    [org, company, ve.timezone, userId],
   );
 
   // ── Potreros y lotes ──────────────────────────────────────────────────
-  // boundary: polígono esquemático (GeoJSON) en unidades de mapa local;
-  // en producción es PostGIS geography con coordenadas reales (Fase 2: dibujo sobre tiles)
-  const poly = (pts: number[][]) => JSON.stringify({ type: 'Polygon', coordinates: [pts] });
+  /**
+   * `boundary` es GeoJSON con coordenadas WGS84 reales (ADR-0018).
+   *
+   * Las formas de abajo son las del croquis original de la finca demo, que estaba dibujado en
+   * unidades de un lienzo de 1000×700 a 3 m por unidad. Se **transponen** a un lugar real —los
+   * llanos de Guárico, que es donde el seed sitúa la finca— conservando la geometría y, por lo
+   * tanto, las superficies. Así el demo sigue viéndose igual pero ahora cae sobre la Tierra y
+   * puede dibujarse sobre una imagen satelital.
+   *
+   * El eje vertical se INVIERTE: en un lienzo la `y` crece hacia abajo y la latitud crece hacia el
+   * norte. Sin invertirlo la finca demo quedaría reflejada de norte a sur.
+   */
+  const ESQUINA_NO = { lon: -67.42, lat: 8.62 }; // esquina noroeste de la finca demo
+  const M_POR_UNIDAD = 3;
+  const mLon = metrosPorGradoLon(ESQUINA_NO.lat);
+  const mLat = metrosPorGradoLat(ESQUINA_NO.lat);
+  const aGeo = ([x, y]: number[]) => [
+    ESQUINA_NO.lon + (x * M_POR_UNIDAD) / mLon,
+    ESQUINA_NO.lat - (y * M_POR_UNIDAD) / mLat,
+  ];
+  const poly = (pts: number[][]) => JSON.stringify({ type: 'Polygon', coordinates: [pts.map(aGeo)] });
   const paddockDefs: [string, number, string, string][] = [
     ['Potrero Norte', 120, 'natural', poly([[25, 25], [390, 20], [405, 255], [35, 275]])],
     ['Potrero Laguna', 95, 'natural', poly([[410, 18], [975, 35], [952, 262], [422, 252]])],
@@ -204,11 +312,24 @@ export async function seedDemo(db: Queryable) {
   ];
   const paddocks: string[] = [];
   for (const [name, area, pasture, boundary] of paddockDefs) {
+    /*
+     * La superficie sale del DIBUJO, no del número de la tabla de arriba.
+     *
+     * Los dos venían del seed por separado y no coincidían: «Loma Sur» declaraba 140 ha y su
+     * polígono medía 80, así que la carga animal del mapa salía 43% corrida y los kg/ha del
+     * rendimiento con ella. Peor: desde que la superficie de un potrero dibujado es DERIVADA, ese
+     * estado ya no se puede crear por la API — el seed estaba fabricando datos que el producto
+     * rechaza.
+     *
+     * El número de `paddockDefs` queda como referencia de cuánto se pretendía que midiera cada uno;
+     * el que vale es el que se mide sobre lo dibujado, igual que en la app.
+     */
     const [{ id }] = await q(
       `INSERT INTO paddocks (tenant_id, farm_id, name, boundary, area_ha, pasture_type, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-      [org, farm, name, boundary, area, pasture, userId],
+      [org, farm, name, boundary, polygonAreaHa(JSON.parse(boundary)), pasture, userId],
     );
     paddocks.push(id);
+    void area;
   }
 
   const lotDefs: [string, string, string][] = [
@@ -263,7 +384,7 @@ export async function seedDemo(db: Queryable) {
     { catCode: 'ternera', sex: 'F', n: 9, ageMo: [7, 11], kg: [130, 195], lot: 2 },
   ];
 
-  const names = ['Estrella', 'Malinche', 'Paloma', 'Golondrina', 'Margarita', 'Fortuna', 'Serena', 'Yerbabuena', 'Centella', 'Amapola', 'Curiosa', 'Morocha', 'Overita', 'Zaina', 'Pampa'];
+  const names = ['Estrella', 'Malinche', 'Paloma', 'Golondrina', 'Margarita', 'Fortuna', 'Serena', 'Yerbabuena', 'Centella', 'Amapola', 'Curiosa', 'Morocha', 'Overita', 'Zaina', 'Llanera'];
   const events: { animal: string; type: string; payload: Record<string, unknown>; at: Date }[] = [];
   let tag = 100;
   const animalIds: { id: string; sex: string; catCode: string; tag: string }[] = [];
@@ -272,7 +393,14 @@ export async function seedDemo(db: Queryable) {
     for (let i = 0; i < d.n; i++) {
       const ageMonths = between(d.ageMo[0], d.ageMo[1]);
       const birth = daysAgo(ageMonths * 30.4);
-      const breedCode = pick(['angus', 'angus', 'hereford', 'brangus', 'braford']);
+      // El rodeo entero era Angus y Hereford: razas de clima templado, imposibles de sostener en el
+      // trópico. Es lo que más se ve, porque la raza sale en la ficha de cada animal.
+      //
+      // La mezcla de ahora es la de una finca venezolana de verdad: Brahman como base —cebuína, que
+      // es lo que aguanta calor y garrapata—, mestizo y Girolando para el doble propósito, que es
+      // como produce la mayoría, y algo de Carora y Criollo Limonero del lado lechero. Las
+      // proporciones se repiten a propósito: `pick` toma uniforme, así que repetir es cómo se pesa.
+      const breedCode = pick(['brahman', 'brahman', 'brahman', 'mestizo', 'mestizo', 'girolando', 'carora', 'criollo_limonero', 'gyr']);
       // Genealogía: los terneros nacen de una vaca y un toro del rodeo
       const isCalf = d.catCode === 'ternero' || d.catCode === 'ternera';
       // El NOVILLO también lleva padre, aunque sin parto registrado: nació antes de que la finca
@@ -690,6 +818,87 @@ export async function seedDemo(db: Queryable) {
     );
   }
 
+  // ── Agricultura: campaña con lotes que rindieron distinto (Fase 4) ───────────────────
+  //
+  // La comparación por cultivo solo enseña algo si hay VARIOS lotes del mismo cultivo y rindieron
+  // distinto: con uno solo no hay índice, y con dos iguales no hay nada que mirar.
+  //
+  //   - Dos lotes de maíz, uno bastante peor que el otro: es la fila que hay que poder ver.
+  //   - Un lote de sorgo cosechado y VENDIDO: es el único que puede tener margen, porque el precio
+  //     sale de una venta real y no de un supuesto.
+  //   - Un lote de maíz sembrado y todavía sin cosechar: tiene costo por hectárea y no tiene rinde.
+  //     La pantalla tiene que distinguirlo de uno que rindió mal.
+  {
+    const [{ id: itemMaiz }] = await q(
+      `INSERT INTO inventory_items (tenant_id, name, unit, created_by) VALUES ($1,'Maíz grano','kg',$2) RETURNING id`,
+      [org, userId],
+    );
+    const [{ id: itemSorgo }] = await q(
+      `INSERT INTO inventory_items (tenant_id, name, unit, created_by) VALUES ($1,'Sorgo grano','kg',$2) RETURNING id`,
+      [org, userId],
+    );
+
+    /** [potrero, cultivo, ha, kg cosechados (0 = sin cosechar), costo total, ítem destino] */
+    const campania: [number, string, number, number, number, string | null][] = [
+      [1, 'maiz', 45, 337500, 21600, itemMaiz], // 7.500 kg/ha
+      [4, 'maiz', 38, 190000, 19000, itemMaiz], // 5.000 kg/ha — bastante peor
+      [2, 'maiz', 30, 0, 12800, null], // sembrado, sin cosechar
+      [5, 'sorgo', 25, 137500, 9500, itemSorgo], // 5.500 kg/ha, y se vendió
+    ];
+
+    for (const [pi, cultivo, ha, kg, costo, destino] of campania) {
+      const siembra = daysAgo(260);
+      const [{ id: crop }] = await q(
+        `INSERT INTO crops (tenant_id, paddock_id, crop_type, variety, planting_date, expected_harvest_date, area_ha, status, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+        [
+          org, paddocks[pi], cultivo, cultivo === 'maiz' ? 'DK 7210' : 'Advanta 1500',
+          siembra.toISOString().slice(0, 10), daysAgo(120).toISOString().slice(0, 10), ha,
+          kg > 0 ? 'harvested' : 'growing', userId,
+        ],
+      );
+
+      // Las labores reparten el costo total: si fuera una sola línea, el costo por hectárea sería
+      // igual de correcto y la pantalla de labores no se parecería a la de una finca.
+      const labores: [string, number, number][] = [
+        ['planting', 250, 0.35],
+        ['fertilization', 235, 0.4],
+        ['spraying', 200, 0.15],
+        ...(kg > 0 ? ([['harvest', 125, 0.1]] as [string, number, number][]) : []),
+      ];
+      for (const [tipo, dias, parte] of labores)
+        await q(
+          `INSERT INTO crop_operations (tenant_id, crop_id, operation_type, performed_at, cost, created_by) VALUES ($1,$2,$3,$4,$5,$6)`,
+          [org, crop, tipo, daysAgo(dias).toISOString(), +(costo * parte).toFixed(2), userId],
+        );
+
+      if (kg > 0)
+        await q(
+          `INSERT INTO harvests (tenant_id, crop_id, harvest_date, yield_quantity, yield_unit, yield_per_ha, moisture_pct, destination_item_id, created_by)
+           VALUES ($1,$2,$3,$4,'kg',$5,$6,$7,$8)`,
+          [org, crop, daysAgo(120).toISOString().slice(0, 10), kg, +(kg / ha).toFixed(3), +between(13, 15.5).toFixed(1), destino, userId],
+        );
+    }
+
+    // La venta del sorgo: sin ella no hay precio real y el margen no existe, que es exactamente lo
+    // que la pantalla tiene que mostrar para el resto de los cultivos.
+    const [{ id: acopio }] = await q(
+      `INSERT INTO business_partners (tenant_id, company_id, type, name) VALUES ($1,$2,'customer','Acopio San Rafael') RETURNING id`,
+      [org, company],
+    );
+    await q(`INSERT INTO customers (tenant_id, partner_id, segment) VALUES ($1,$2,'other')`, [org, acopio]);
+    const [{ id: ventaGrano }] = await q(
+      `INSERT INTO sales (tenant_id, company_id, customer_partner_id, document_number, sale_date, type, currency, subtotal, tax_total, total, status, created_by)
+       VALUES ($1,$2,$3,'VTA-2026-0031',$4,'crop','USD',13750,0,13750,'delivered',$5) RETURNING id`,
+      [org, company, acopio, daysAgo(100).toISOString().slice(0, 10), userId],
+    );
+    await q(
+      `INSERT INTO sale_lines (tenant_id, sale_id, item_id, description, quantity, unit_price, tax_rate, line_total, created_by)
+       VALUES ($1,$2,$3,'Sorgo grano cosecha 2026',137500,0.1,0,13750,$4)`,
+      [org, ventaGrano, itemSorgo, userId],
+    );
+  }
+
   // ── RRHH: empleados y partes de trabajo (Fase 3.4) ───────────────────────────────────
   //
   // El corte «en qué se va la mano de obra» solo enseña algo si las horas se parecen a las de una
@@ -783,7 +992,10 @@ export async function seedDemo(db: Queryable) {
   // La venta queda en `draft` a propósito: el aviso existe para leerse ANTES de cerrarla.
   {
     const [{ id: socioExportador }] = await q(
-      `INSERT INTO business_partners (tenant_id, company_id, type, name, tax_id) VALUES ($1,$2,'customer','Exportadora del Llano','J-30158742-6') RETURNING id`,
+      // El RIF que había acá (`J-30158742-6`) NO cerraba el dígito verificador. No molestaba porque
+      // el país de la demo era `AR` y el validador no corría; con `VE` sí corre. Este es el mismo
+      // cuerpo con el dígito que calcula `isValidRif`.
+      `INSERT INTO business_partners (tenant_id, company_id, type, name, tax_id, tax_id_normalized) VALUES ($1,$2,'customer','Exportadora del Llano','J-30158742-1','J301587421') RETURNING id`,
       [org, company],
     );
     await q(`INSERT INTO customers (tenant_id, partner_id, segment) VALUES ($1,$2,'export')`, [org, socioExportador]);
@@ -842,7 +1054,7 @@ export async function seedDemo(db: Queryable) {
     );
     const [{ id: estacion }] = await q(
       `INSERT INTO devices (tenant_id, farm_id, device_type_id, serial_number, name, status, created_by)
-       VALUES ($1,$2,$3,'WS-0001','Estación El Ombú','active',$4) RETURNING id`,
+       VALUES ($1,$2,$3,'WS-0001','Estación El Samán','active',$4) RETURNING id`,
       [org, farm, tipoEstacion, userId],
     );
 
@@ -1051,24 +1263,27 @@ export async function seedDemo(db: Queryable) {
   }
 
   // ── Segundo tenant: prueba viviente del aislamiento RLS ───────────────
+  //
+  // «El Ombú» era un árbol de la pampa; el samán es el emblemático venezolano. La misma razón por
+  // la que la estancia pasó a hato: la demo tiene que sonar a donde se usa.
   const [{ id: mariaId }] = await q(
-    `INSERT INTO users (email, full_name, locale, password_hash) VALUES ('maria@elombu.com','María Fernández','es-AR',$1) RETURNING id`,
-    [await hashPassword('ombu1234')],
+    `INSERT INTO users (email, full_name, locale, password_hash) VALUES ($3,'María Fernández',$1,$2) RETURNING id`,
+    [ve.locale, await hashPassword(DEMO_ACCOUNTS.b.password), DEMO_ACCOUNTS.b.email],
   );
   const [{ id: orgB }] = await q(
     `INSERT INTO organizations (name, legal_name, country_code, default_currency, default_locale, timezone, created_by)
-     VALUES ('Agropecuaria El Ombú','El Ombú S.R.L.','AR','ARS','es-AR','America/Argentina/Buenos_Aires',$1) RETURNING id`,
-    [mariaId],
+     VALUES ('Agropecuaria El Samán','El Samán, C.A.','VE',$1,$2,$3,$4) RETURNING id`,
+    [ve.currency, ve.locale, ve.timezone, mariaId],
   );
   await q(`SELECT set_config('app.tenant_id', $1, false)`, [orgB]);
   await q(`INSERT INTO user_role_assignments (tenant_id, user_id, role_id) VALUES ($1,$2,$3)`, [orgB, mariaId, ownerRole]);
   const [{ id: companyB }] = await q(
-    `INSERT INTO companies (tenant_id, name, country_code, functional_currency, created_by)
-     VALUES ($1,'El Ombú S.R.L.','AR','ARS',$2) RETURNING id`,
-    [orgB, mariaId],
+    `INSERT INTO companies (tenant_id, name, tax_id, tax_id_normalized, country_code, functional_currency, created_by)
+     VALUES ($1,'El Samán, C.A.','J-29123456-8','J291234568','VE',$2,$3) RETURNING id`,
+    [orgB, ve.currency, mariaId],
   );
   const [{ id: farmB }] = await q(
-    `INSERT INTO farms (tenant_id, company_id, name, total_area_ha, created_by) VALUES ($1,$2,'Campo El Ombú',320,$3) RETURNING id`,
+    `INSERT INTO farms (tenant_id, company_id, name, total_area_ha, created_by) VALUES ($1,$2,'Fundo El Samán',320,$3) RETURNING id`,
     [orgB, companyB, mariaId],
   );
   for (let i = 0; i < 5; i++) {
@@ -1084,10 +1299,47 @@ export async function seedDemo(db: Queryable) {
       String(501 + i),
     ]);
   }
+  /*
+   * La estadía ACTUAL de cada lote en su potrero, abierta.
+   *
+   * Las rotaciones históricas de arriba quedan todas cerradas, así que sin esto ningún lote tenía
+   * pastoreo abierto: la ocupación mostraba los potreros ocupados —eso ahora se deriva de dónde
+   * están los lotes— pero sin desde cuándo, y los días de pastoreo salían en blanco. La app real ya
+   * abre el pastoreo al rotar; esto es para que el demo se vea como se va a ver la finca.
+   */
+  await q(
+    `INSERT INTO grazing_records (tenant_id, paddock_id, lot_id, entry_date, pre_grazing_kg_dm_ha, created_by)
+     SELECT l.tenant_id, l.current_paddock_id, l.id, CURRENT_DATE - 18, 2800, $2
+       FROM lots l
+      WHERE l.tenant_id = $1 AND l.current_paddock_id IS NOT NULL AND l.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM grazing_records g
+                         WHERE g.lot_id = l.id AND g.tenant_id = l.tenant_id AND g.exit_date IS NULL AND g.deleted_at IS NULL)`,
+    [org, userId],
+  );
+
+  /*
+   * El ingreso de cada animal a su lote, para que el historial del lote no nazca vacío.
+   *
+   * El seed inserta el hato con su `current_lot_id` puesto —es una carga masiva, no pasa por los
+   * servicios— y el historial del lote se arma con `animal_movements`. Sin esto el demo mostraba
+   * lotes de 21 y 25 cabezas con CERO movimientos: animales que aparecieron de la nada, justo en la
+   * pantalla que se llama trazabilidad. La app real ya registra el alta como ingreso; esto es para
+   * que el demo se vea como se va a ver la finca.
+   *
+   * Una sola sentencia y no una por animal: es un seed, y el costo se paga en cada arranque de dev.
+   */
+  await q(
+    `INSERT INTO animal_movements (tenant_id, animal_id, moved_at, from_lot_id, to_lot_id, from_paddock_id, to_paddock_id, reason, created_by, origin, movement_id)
+     SELECT a.tenant_id, a.id, a.created_at, NULL, a.current_lot_id, NULL, a.current_paddock_id, 'alta del animal', $2, 'import', gen_random_uuid()
+       FROM animals a
+      WHERE a.tenant_id = $1 AND a.current_lot_id IS NOT NULL AND a.deleted_at IS NULL`,
+    [org, userId],
+  );
+
   // Restaurar el contexto del tenant principal para el resto del boot
   await q(`SELECT set_config('app.tenant_id', $1, false)`, [org]);
 
   console.log(
-    `Seed: ${animalIds.length} animales (+5 de El Ombú), ${events.length} eventos, ${pregnant} preñeces. Usuarios: cowinance@gmail.com/cowinance · maria@elombu.com/ombu1234`,
+    `Seed: ${animalIds.length} animales (+5 de El Samán), ${events.length} eventos, ${pregnant} preñeces. Usuarios: cowinance@gmail.com/cowinance · maria@elsaman.com/saman1234`,
   );
 }

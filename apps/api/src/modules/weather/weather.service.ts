@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import {
+import { addFarmDays,
   type DailyWeather,
   type ProductionSystem,
   dailyThi,
@@ -197,19 +197,31 @@ export class WeatherService {
 
   /** Serie diaria: una fila por día con cada métrica agregada según corresponda. */
   async daily(params: RangeParams = {}): Promise<(DailyWeather & { thi: number | null; heat_stress: string | null })[]> {
-    const { from, to } = this.range(params);
+    const { from, to } = await this.range(params);
     const agregados = METRIC_LIST.map(
       (m) => `${sqlAggregate(DAILY_AGGREGATE[m])}(value) FILTER (WHERE metric = '${m}') AS ${m}`,
     ).join(',\n              ');
 
     const rows = await this.db.query<Record<string, string | null>>(
-      `SELECT (r.recorded_at AT TIME ZONE 'UTC')::date::text AS date,
+      // El día es el de la FINCA, no el de Greenwich.
+      //
+      // Acá decía `AT TIME ZONE 'UTC'`, que PISA la zona de la sesión. Y la sesión ya trae la de la
+      // finca: `applyTenantContext` la fija en cada transacción justamente para que las fechas no
+      // corran en la del servidor. Al forzar UTC, una medición de las 21:00 en el campo —que en
+      // Venezuela es la 01:00 UTC del día siguiente— caía en el balde de mañana.
+      //
+      // No es cosmético: los bordes del rango vienen de `db.today()`, que SÍ es día de finca, así
+      // que se filtraba con un calendario y se agrupaba con otro. Cada día del año, las últimas
+      // horas de luz se contaban en el día equivocado, y el «hoy» del motor de alertas arrancaba
+      // con la noche de ayer adentro. Sacar el `AT TIME ZONE` alcanza: el `::date` de un
+      // `timestamptz` usa la zona de la sesión, que es la que corresponde.
+      `SELECT r.recorded_at::date::text AS date,
               ${agregados}
        FROM sensor_readings r
        JOIN devices d ON d.id = r.device_id AND d.tenant_id = r.tenant_id AND d.deleted_at IS NULL
        JOIN device_types t ON t.id = d.device_type_id AND t.category = 'environmental'
        WHERE r.tenant_id = $1
-         AND (r.recorded_at AT TIME ZONE 'UTC')::date BETWEEN $2::date AND $3::date
+         AND r.recorded_at::date BETWEEN $2::date AND $3::date
          AND ($4::uuid IS NULL OR r.device_id = $4::uuid)
        GROUP BY 1 ORDER BY 1`,
       [this.db.tenant, from, to, params.stationId ?? null],
@@ -225,7 +237,7 @@ export class WeatherService {
 
   /** Indicadores del período (los cuatro que pide el catálogo) + la serie que los sustenta. */
   async summary(params: RangeParams = {}) {
-    const { from, to } = this.range(params);
+    const { from, to } = await this.range(params);
     const days = await this.daily({ ...params, from, to });
     const summary = summarizeWeather(days, from, to, {
       system: params.system,
@@ -269,8 +281,8 @@ export class WeatherService {
     // Se mira una ventana de 2 días y se toma el último con datos: una estación que vuelca a la
     // madrugada dejaría "hoy" vacío hasta el mediodía, y una alerta de calor que aparece a las
     // 14 h llega tarde.
-    const hoy = new Date().toISOString().slice(0, 10);
-    const ayer = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+    const hoy = await this.db.today();
+    const ayer = addFarmDays(await this.db.today(), -1);
     const dias = await this.daily({ from: ayer, to: hoy, system });
     const ultimo = dias.at(-1);
     if (!ultimo) return null;
@@ -286,9 +298,9 @@ export class WeatherService {
   }
 
   /** Rango por defecto: los últimos 30 días. */
-  private range(params: RangeParams): { from: string; to: string } {
-    const to = params.to ?? new Date().toISOString().slice(0, 10);
-    const from = params.from ?? new Date(new Date(to).getTime() - 29 * 86400000).toISOString().slice(0, 10);
+  private async range(params: RangeParams): Promise<{ from: string; to: string }> {
+    const to = params.to ?? (await this.db.today());
+    const from = params.from ?? addFarmDays(to, -29);
     if (from > to)
       throw new BadRequestException({ code: 'weather.invalid_range', title: 'La fecha inicial es posterior a la final' });
     return { from, to };

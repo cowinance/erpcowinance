@@ -7,6 +7,10 @@ import { AnimalWriteService } from './animal-write.service';
 import { SyncVersionStore } from '../sync/registry/sync-version.store';
 import { ServerOriginChangesetWriter } from '../sync/registry/server-origin-changeset.writer';
 import { ANIMAL_IMPORT_DESCRIPTOR } from './animal-import-descriptor';
+import { MovementService } from '../land/movement.service';
+
+/** Un «hoy» fijo: la validación de fecha necesita saber qué es futuro, y un test no puede depender del reloj. */
+const HOY_TEST = '2026-07-29';
 
 /**
  * Auditoría Fase 3c — el alta por PLANILLA acepta lo mismo que el alta manual: raza, RFID,
@@ -23,7 +27,7 @@ describe('Importación de animales — raza / RFID / oficial / lote (Fase 3c)', 
 
   const persist = (raw: any) =>
     db.tx(async (q) => {
-      const nv = writer.normalizeAndValidate(raw);
+      const nv = writer.normalizeAndValidate(raw, HOY_TEST);
       if (!nv.ok) return { failed: nv.errors };
       const check = await writer.checkAgainstDb(q, nv.input);
       if ('skip' in check) return { skipped: check.skip };
@@ -44,7 +48,7 @@ describe('Importación de animales — raza / RFID / oficial / lote (Fase 3c)', 
     process.env.SEED_DEMO = 'on';
     db = new DbService();
     await db.onModuleInit();
-    writer = new AnimalWriteService(db, new SyncVersionStore(db), new ServerOriginChangesetWriter(db));
+    writer = new AnimalWriteService(db, new SyncVersionStore(db), new ServerOriginChangesetWriter(db), new MovementService(db, new SyncVersionStore(db), new ServerOriginChangesetWriter(db)));
     lotId = (await db.query<{ id: string }>(`SELECT id FROM lots WHERE tenant_id=$1 LIMIT 1`, [db.tenant]))[0].id;
     // PGlite tiene UNA conexión: `persistNewAnimal` llama `db.defaultFarm()`, que si no está
     // cacheada consultaría por fuera de la tx y se bloquearía. Se precalienta acá (en la app real
@@ -122,5 +126,58 @@ describe('Importación de animales — raza / RFID / oficial / lote (Fase 3c)', 
     expect(ids).toHaveLength(1); // solo el visual
     const breeds = await db.query<any>(`SELECT 1 FROM animal_breeds WHERE animal_id=$1`, [res.animalId]);
     expect(breeds).toHaveLength(0);
+  });
+
+  it('LA CATEGORÍA ENTRA COMO LA ESCRIBE EL PRODUCTOR, no solo en minúscula exacta', async () => {
+    // Se buscaba con igualdad exacta contra el CÓDIGO: entraba `vaca` y rebotaban `Vaca`, `VACA`,
+    // `Toro` y ` vaca `. Medido contra la app, en una planilla real casi todas las filas fallaban
+    // con «Categoría inexistente» — porque «Vaca» con mayúscula es además el NOMBRE que muestra el
+    // sistema, no un invento del productor.
+    const escrituras = ['Vaca', 'VACA', ' vaca ', 'vaca'];
+    for (let i = 0; i < escrituras.length; i++) {
+      const r: any = await persist({ tag: `CAT-${i}`, sex: 'H', category_code: escrituras[i] });
+      expect(r.animalId, `«${escrituras[i]}» debería entrar`).toBeTruthy();
+      const [fila] = await db.query<{ code: string }>(
+        `SELECT c.code FROM animals a JOIN animal_categories c ON c.id = a.category_id WHERE a.id = $1`,
+        [r.animalId],
+      );
+      expect(fila.code, 'todas resuelven al MISMO código').toBe('vaca');
+    }
+  });
+
+  it('el plural también, y resuelve al singular del catálogo', async () => {
+    const r: any = await persist({ tag: 'CAT-PL', sex: 'M', category_code: 'Novillos' });
+    expect(r.animalId).toBeTruthy();
+    const [fila] = await db.query<{ code: string }>(
+      `SELECT c.code FROM animals a JOIN animal_categories c ON c.id = a.category_id WHERE a.id = $1`,
+      [r.animalId],
+    );
+    expect(fila.code).toBe('novillo');
+  });
+
+  it('el productor escribe el NOMBRE que ve, no el código interno', async () => {
+    // Con el catálogo del seed nombre y código coinciden al normalizar («Vaca»/`vaca`), así que esa
+    // mitad de la regla no se nota. Se nota con un catálogo propio —los catálogos son editables desde
+    // Configuración— donde el código es una abreviatura y el nombre es lo que se muestra en pantalla.
+    // El productor copia de la pantalla; el código no lo vio nunca.
+    const especie = (await db.query<{ id: string }>(`SELECT id FROM species WHERE code = 'bovine'`))[0].id;
+    await db.query(
+      `INSERT INTO animal_categories (species_id, code, name, sex) VALUES ($1,'vqll','Vaquillona de reposición','F')`,
+      [especie],
+    );
+
+    const r: any = await persist({ tag: 'CAT-NOM', sex: 'H', category_code: 'Vaquillona de reposición' });
+    expect(r.animalId, 'escribiendo el nombre de pantalla tiene que entrar').toBeTruthy();
+    const [fila] = await db.query<{ code: string }>(
+      `SELECT c.code FROM animals a JOIN animal_categories c ON c.id = a.category_id WHERE a.id = $1`,
+      [r.animalId],
+    );
+    expect(fila.code, 'y resuelve al código real').toBe('vqll');
+  });
+
+  it('una categoría que NO existe se sigue rechazando', async () => {
+    // La otra mitad: la tolerancia no puede volverse un «sí» a cualquier cosa.
+    const r: any = await persist({ tag: 'CAT-NO', sex: 'H', category_code: 'Pegaso' });
+    expect(r.failed?.some((e: any) => e.field === 'category_code')).toBe(true);
   });
 });

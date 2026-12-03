@@ -1,6 +1,6 @@
 export { computeWithdrawal } from './withdrawal';
 export type { WithdrawalResult } from './withdrawal';
-export { TREATABLE_STATUS, HealthApplicationError, isTreatableStatus, assertTreatable } from './application';
+export { TREATABLE_STATUS, HealthApplicationError, isTreatableStatus, assertTreatable, assertNotBeforeBirth } from './application';
 export {
   CLINICAL_CASE_STATUSES,
   OPEN_CASE_STATUSES,
@@ -13,6 +13,8 @@ export {
   assertCaseOutcome,
   assertCaseTransition,
   isOpenCaseStatus,
+  isTerminalCaseStatus,
+  assertCaseAcceptsActivity,
 } from './clinical-case';
 export type { ClinicalCaseStatus, ClinicalCaseSeverity, ClinicalCaseOutcome } from './clinical-case';
 export { ADMISSION_KINDS, InvalidAdmissionError, assertAdmissionKind, resolveAdmissionKind } from './admission';

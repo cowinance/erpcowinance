@@ -35,6 +35,19 @@ cuando un número cambia a propósito — nunca automáticamente.
 | **Duplicación** | `jscpd` (`api/src` + packages) | **4.17%** (16 clones) | Subió respecto al 0.89% de F0 por los 5 handlers de eventos de F6 (INSERTs de forma casi idéntica → clones **sintácticos**, no semánticos). jscpd **no** ve la duplicación que importa (reglas de negocio en varios lugares) — esa la enforcea la revisión y la Regla Permanente 1, no el tool. Vigilar tendencia, no perseguir el número. |
 | **Tamaño de archivos** (God-object watch) | conteo de líneas (`apps/api/src`) | servicio más grande **340** (`alerts.service.ts`); `sync.service` **272** (era 581 pre-F6) | Detecta reaparición de God-objects — lo que detectó el problema fue el tamaño, no la complejidad ciclomática. Alertar si algo crece anómalamente. (`seed.ts` 453 es data, no un servicio.) |
 
+## Revisiones del baseline
+
+La tabla de arriba es la foto de cierre de F9 y se deja como registro histórico. Acá se anota
+cada vez que el número **vivo** de `scripts/audit-arch.mjs` cambia, y por qué.
+
+| Fecha | Indicador | De → a | Motivo |
+|---|---|---|---|
+| 2026-08-12 | `largestServiceLines` | 340 → **1141** | `herd.service.ts` creció hasta 1141 líneas y el indicador imprimía `▼ +801 vs baseline` en cada corrida. Una alarma que no puede volver a verde se lee como ruido y deja de informar. El control que efectivamente frena el crecimiento es el gate `MAX_SERVICE_LINES` (1150), no este indicador; el indicador mide **tendencia**, y para eso tiene que partir de la realidad. Nota: quedan 9 líneas de margen contra el gate — el próximo cambio en ese archivo debería ser partirlo, no agrandarlo. |
+| 2026-08-15 | `largestServiceLines` | 1141 → **1094** | Se partió `herd.service.ts` (1141 → 940) extrayendo `AnimalIdentifiersService` y `AnimalQualityService`. El servicio más grande pasa a ser `alerts.service.ts` (1094), que queda como el próximo candidato a partir. **El techo `MAX_SERVICE_LINES` no se movió**: el trinquete pide estar "apenas por encima del peor caso actual", y 1150 sobre 1094 lo cumple. Bajarlo a ~1100 dejaría a `alerts.service.ts` con 6 líneas de margen, o sea mudaría el problema en vez de resolverlo; corresponde bajarlo junto con esa partición, no antes. |
+| 2026-08-15 | `largestServiceLines` | 1094 → **978** | Se partió `alerts.service.ts` (1094 → 477) extrayendo `AlertRulesService`, el motor que decide qué alertas deberían existir. El mayor pasa a ser `repro.service.ts` (978). |
+| 2026-08-15 | `MAX_SERVICE_LINES` (gate) | 1150 → **1000** | Ahora sí corresponde bajar el trinquete: con el peor caso en 978, un techo de 1150 dejaba 172 líneas de margen y ya no frenaba nada — que es lo contrario de lo que un trinquete hace. A 1000 quedan 22 líneas sobre `repro.service.ts`, la misma holgura ajustada con la que se fijó 1150 sobre 1141. **`repro.service.ts` es el próximo a partir.** Nota de método: el gate solo mira archivos `*.service.ts`, así que una extracción a `*.engine.ts` o similar lo esquivaría sin querer; por eso el motor de alertas se llama `alert-rules.service.ts` y no `alert-rules.engine.ts`. |
+| 2026-08-15 | `largestServiceLines` | 978 → **940** | Se partió `repro.service.ts` (978 → 795) extrayendo `ReproStatusService`. El mayor vuelve a ser `herd.service.ts` (940). **El techo se dejó en 1000, no se bajó a ~950.** Acá la campaña de "partir el servicio más grande" llegó a su límite útil: a `herd.service.ts` le queda el CRUD del animal —listar, ver, crear, editar, ficha 360—, que es un solo caso de uso. Las tres particiones anteriores cortaron por costuras que ya existían en el archivo; la próxima tendría que cortar contra la veta, y un techo que obliga a eso deja de proteger el diseño para empezar a deformarlo. Si el tamaño vuelve a molestar, el candidato honesto es `db/seed.ts` (1309), que el gate no mira porque es data. |
+
 ## Cómo correr
 
 ```bash

@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { addFarmDays, asFarmDate } from '@cowinance/domain';
 import { randomUUID } from 'crypto';
 import { HlcClock } from '@cowinance/sync-core';
 import type { PutOp } from '@cowinance/sync-core';
@@ -26,6 +27,57 @@ import { ServerOriginChangesetWriter } from '../sync/registry/server-origin-chan
 export type TaskOrigin = 'rest' | 'health' | 'sync' | 'repro';
 export type TaskType = 'health' | 'breeding' | 'feeding' | 'maintenance' | 'crop' | 'general';
 export type TaskPriority = 'low' | 'normal' | 'high' | 'urgent';
+
+/**
+ * Los valores que la BASE acepta para tipo y prioridad, escritos una vez.
+ *
+ * Estaban en el `CHECK` de la tabla y en un `Set` suelto dentro de `setPriority`, pero NO en el
+ * alta: `createTask` tomaba `input.priority` y lo mandaba al `INSERT` sin mirarlo. Una prioridad
+ * inventada llegaba al `CHECK` y el endpoint contestaba 500 — una caída, no un rechazo, sobre un
+ * dato que el productor puede corregir.
+ *
+ * Van acá porque `createTask` es el EMBUDO: por él pasan el alta REST, los planes sanitarios, las
+ * reglas automáticas, las recurrencias y el sync. Validar en el controlador —como se hacía con el
+ * tipo— deja abiertas las otras cuatro puertas: una recurrencia con un tipo inventado revienta
+ * recién al materializarse, lejos de quien la creó.
+ */
+export const TASK_TYPES: readonly TaskType[] = ['health', 'breeding', 'feeding', 'maintenance', 'crop', 'general'];
+export const TASK_PRIORITIES: readonly TaskPriority[] = ['low', 'normal', 'high', 'urgent'];
+
+/**
+ * A qué puede apuntar una tarea, y en qué tabla vive eso.
+ *
+ * `related_id` es POLIMÓRFICO: apunta a un animal, un lote, un potrero o una asignación de
+ * protocolo según lo que diga `related_type`. Por eso no hay clave foránea que lo proteja —una
+ * columna no puede referenciar cuatro tablas— y por eso la comprobación tiene que ser explícita.
+ *
+ * Sin ella se aceptaba cualquier cosa: una tarea sobre un animal inexistente, y un `related_type`
+ * inventado como «tractor». Lo que queda es una tarea cuyo enlace no lleva a ningún lado y que en
+ * el tablero aparece sin nombre de relacionado, sin que nadie sepa por qué.
+ *
+ * La lista SON los tipos que el sistema usa —animal, lote y asignación de protocolo— más potrero,
+ * que el tablero ya sabe resolver aunque todavía nada lo cree.
+ */
+const RELATED_TABLES: Record<string, string> = {
+  animal: 'animals',
+  lot: 'lots',
+  paddock: 'paddocks',
+  protocol_assignment: 'repro_protocol_assignments',
+};
+
+/**
+ * Cómo se llama cada cosa en castellano, para el mensaje de error.
+ *
+ * Los códigos son internos —`lot`, `protocol_assignment`— y el mensaje lo lee el productor: «No
+ * existe el lot al que apunta la tarea» suena a que se rompió el sistema, no a que hay un dato mal.
+ */
+const RELATED_LABELS: Record<string, string> = {
+  animal: 'animal',
+  lot: 'lote',
+  paddock: 'potrero',
+  protocol_assignment: 'protocolo',
+};
+export const TASK_RELATED_TYPES: readonly string[] = Object.keys(RELATED_TABLES);
 
 export interface TaskContext {
   origin: TaskOrigin;
@@ -73,7 +125,15 @@ export interface TaskBoardFilters {
   priority?: string;
   assignedTo?: string; // uuid | 'me' | 'unassigned'
   type?: string; // módulo (health|breeding|feeding|maintenance|crop|general)
-  bucket?: string; // overdue|today|next7|month|nodate|later|done|canceled
+  /**
+   * overdue|today|next7|month|nodate|later|done|canceled. Acepta VARIOS.
+   *
+   * Acepta varios porque el Inicio necesita exactamente dos —vencidas y de hoy— y sin esto pedía
+   * TODAS las abiertas y descartaba el resto en memoria: 37 filas traídas para usar 1 en el demo,
+   * cada una con sus joins de responsable y de entidad relacionada. Y crecía con las tareas
+   * abiertas de la finca, no con el trabajo del día.
+   */
+  bucket?: string | string[];
   relatedType?: string;
   relatedId?: string;
   q?: string;
@@ -109,6 +169,14 @@ export class TaskService {
     const taskId = input.taskId ?? randomUUID();
     const type = input.type ?? 'general';
     const priority = input.priority ?? 'normal';
+    // Tipo y prioridad, ANTES del INSERT. Sin esto el valor viajaba hasta el `CHECK` de la tabla y
+    // salía como 500. El mensaje nombra lo que se puede escribir: quien se equivoca necesita saber
+    // cuáles son las opciones, no que «algo falló».
+    if (!TASK_TYPES.includes(type))
+      throw new BadRequestException({ code: 'task.type_invalid', title: `Tipo de tarea inválido: ${type}. Puede ser ${TASK_TYPES.join(', ')}.` });
+    if (!TASK_PRIORITIES.includes(priority))
+      throw new BadRequestException({ code: 'task.priority_invalid', title: `Prioridad inválida: ${priority}. Puede ser ${TASK_PRIORITIES.join(', ')}.` });
+
     const dueDate = input.dueDate ?? null;
     const description = input.description ?? null;
     const relatedType = input.relatedType ?? null;
@@ -116,6 +184,35 @@ export class TaskService {
     const assignedTo = input.assignedTo ?? null;
     const ruleKey = input.ruleKey ?? null;
     const recurrenceId = input.recurrenceId ?? null;
+
+    /*
+     * A qué apunta la tarea: el tipo tiene que ser conocido Y la fila tiene que existir.
+     *
+     * Las dos mitades hacen falta. Sin la primera entraba un `related_type` inventado; sin la
+     * segunda, una tarea sobre un animal que no existe. En los dos casos queda un enlace que no
+     * lleva a ningún lado, y el tablero la muestra sin nombre de relacionado — un hueco que desde la
+     * pantalla no se puede explicar ni corregir.
+     *
+     * Va en `createTask` porque es el embudo: por él pasan REST, los planes sanitarios, las reglas
+     * automáticas, las recurrencias y el sync. Cuesta una consulta por tarea sobre una clave
+     * primaria; es el precio de que la referencia sea cierta y no una suposición de cada llamador.
+     */
+    if (relatedType != null) {
+      const tabla = RELATED_TABLES[relatedType];
+      if (!tabla)
+        throw new BadRequestException({
+          code: 'task.related_type_invalid',
+          title: `«${relatedType}» no es algo a lo que una tarea pueda apuntar. Puede ser ${TASK_RELATED_TYPES.map((x) => RELATED_LABELS[x]).join(', ')}.`,
+        });
+      if (!relatedId)
+        throw new BadRequestException({ code: 'task.related_id_missing', title: `Falta indicar a qué ${RELATED_LABELS[relatedType]} apunta la tarea.` });
+      const existe = await q.one<{ id: string }>(
+        `SELECT id FROM ${tabla} WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`,
+        [relatedId, t],
+      );
+      if (!existe)
+        throw new BadRequestException({ code: 'task.related_not_found', title: `No existe el ${RELATED_LABELS[relatedType]} al que apunta la tarea.` });
+    }
 
     // Dedup de AUTOGENERADAS (E4): una tarea VIVA por (tenant, rule_key). Si ya existe una
     // pendiente/en-curso con esta clave, no se crea otra (idempotente; race-safe con el índice
@@ -220,8 +317,24 @@ export class TaskService {
         [existing.recurrence_id, t],
       );
       if (rec) {
-        const base = rec.anchor === 'completed_at' ? completedAt : (existing.due_date ?? completedAt);
-        const next = new Date(new Date(base).getTime() + rec.interval_days * 86400000).toISOString().slice(0, 10);
+        /**
+         * De qué fecha se cuenta el próximo vencimiento. El anclaje decide, y NO son la misma clase
+         * de dato:
+         *
+         * - `completed_at` es un INSTANTE de verdad ("se completó a las 20:30"). Se lleva al día de
+         *   la finca: sin eso, completar de noche adelantaba la próxima ocurrencia un día.
+         * - `due_date` es una fecha CALENDARIO que la tabla guarda en una columna `timestamptz`, a
+         *   medianoche UTC. Pasarla por la zona de la finca la leería como las 21:00 del día
+         *   anterior y correría toda la serie hacia atrás. Se toma su parte de fecha tal como se
+         *   escribió, que es lo que significa.
+         *
+         * Es una tensión del modelo —un día guardado como instante—, no de este cálculo. Mientras
+         * la columna sea `timestamptz`, el que sabe cuál de las dos cosas es el valor es el anclaje.
+         */
+        const next =
+          rec.anchor === 'completed_at'
+            ? addFarmDays(asFarmDate(completedAt, await this.db.timeZone()), rec.interval_days)
+            : addFarmDays(new Date(existing.due_date ?? completedAt).toISOString().slice(0, 10), rec.interval_days);
         await q.query(`UPDATE task_recurrences SET next_due = $3, updated_at = now() WHERE id = $1 AND tenant_id = $2`, [existing.recurrence_id, t, next]);
       }
     }
@@ -305,10 +418,19 @@ export class TaskService {
 
     const newDue = input.dueDate ?? null;
     const curDue = existing.due_date ?? null;
-    // due_date es timestamptz → comparar por instante (una fecha y su timestamptz coinciden).
-    const same =
-      (curDue == null && newDue == null) ||
-      (curDue != null && newDue != null && new Date(curDue).getTime() === new Date(newDue).getTime());
+    /**
+     * Se comparan DÍAS, no instantes.
+     *
+     * Un vencimiento es una fecha calendario, aunque la columna sea `timestamptz`. La versión
+     * anterior comparaba instantes —decía que «una fecha y su timestamptz coinciden»— y eso solo
+     * era cierto mientras la sesión corría en UTC: con la sesión en la zona de la finca,
+     * `'2026-08-15'` y lo que devuelve la base (`2026-08-15 00:00:00-03`) están a tres horas, así
+     * que reprogramar a la MISMA fecha se registraba como un cambio, con su versión y su entrada
+     * en el historial.
+     */
+    const tz = await this.db.timeZone(q);
+    const dia = (v: string | null) => (v == null ? null : asFarmDate(v, tz));
+    const same = dia(curDue) === dia(newDue);
     if (same) return { changed: false, syncOp: null }; // no-op
 
     const hlc = ctx.hlc ?? this.serverClock.tick();
@@ -358,7 +480,7 @@ export class TaskService {
   /** Cambia la prioridad (E3). Diff-aware; versiona `priority` (sync); historial priority_change. */
   async setPriority(q: Q, input: { taskId: string; priority: TaskPriority }, ctx: TaskContext): Promise<{ changed: boolean; syncOp: PutOp | null }> {
     const t = this.db.tenant;
-    const PRIORITIES = new Set<TaskPriority>(['low', 'normal', 'high', 'urgent']);
+    const PRIORITIES = new Set<TaskPriority>(TASK_PRIORITIES);
     if (!PRIORITIES.has(input.priority)) throw new BadRequestException({ code: 'task.invalid_priority', title: 'Prioridad inválida' });
     const existing = await q.one<{ id: string; priority: string }>(
       `SELECT id, priority FROM tasks WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`,
@@ -459,17 +581,32 @@ export class TaskService {
     });
   }
 
-  /** Lectura mínima (P6-1: verificación + preparación de la lista web de P6-2). */
-  async list(status?: string): Promise<Record<string, unknown>[]> {
+  /**
+   * Lectura mínima de tareas (P6-1).
+   *
+   * **Acotada.** No lo estaba: devolvía TODAS las tareas que la finca tuvo en su vida, en todos los
+   * estados. Con las reglas automáticas generando tareas a diario eso son ~3.000 al año — medido,
+   * 904 KB en una respuesta al primer año y 4,5 MB al quinto. El endpoint hermano, `board`, tenía
+   * tope desde siempre; era éste el que estaba solo. Se usan los mismos números para que las dos
+   * puertas signifiquen lo mismo.
+   *
+   * **«open» también significa lo mismo que en `board`**: pendientes MÁS en curso. Antes buscaba un
+   * estado literal llamado «open», que no existe, así que `?status=open` devolvía cero — la misma
+   * palabra contestando distinto en dos endpoints.
+   */
+  async list(status?: string, limit?: number): Promise<Record<string, unknown>[]> {
     const args: unknown[] = [this.db.tenant];
     const where = [`tenant_id = $1`, `deleted_at IS NULL`];
-    if (status && status !== 'all') {
+    if (!status || status === 'open') where.push(`status IN ('pending','in_progress')`);
+    else if (status !== 'all') {
       args.push(status);
       where.push(`status = $${args.length}`);
     }
+    const take = Math.min(Math.max(limit ?? 500, 1), 1000);
+    args.push(take);
     return this.db.query(
       `SELECT id, title, description, type, due_date, priority, status, related_type, related_id, completed_at
-       FROM tasks WHERE ${where.join(' AND ')} ORDER BY due_date NULLS LAST, created_at`,
+       FROM tasks WHERE ${where.join(' AND ')} ORDER BY due_date NULLS LAST, created_at LIMIT $${args.length}`,
       args,
     );
   }
@@ -542,8 +679,9 @@ export class TaskService {
         ELSE 'later' END`;
 
     if (filters.bucket) {
-      args.push(filters.bucket);
-      where.push(`(${bucketExpr}) = $${args.length}`);
+      // `= ANY($n)` sirve para uno y para varios, así que no hay dos caminos que mantener.
+      args.push(Array.isArray(filters.bucket) ? filters.bucket : [filters.bucket]);
+      where.push(`(${bucketExpr}) = ANY($${args.length}::text[])`);
     }
     const limit = Math.min(Math.max(filters.limit ?? 500, 1), 1000);
     args.push(limit);
@@ -589,6 +727,29 @@ export class TaskService {
            count(*) FILTER (WHERE status = 'done' AND completed_at::date = CURRENT_DATE)::int AS done_today,
            count(*) FILTER (WHERE status = 'done' AND completed_at >= date_trunc('week', CURRENT_DATE))::int AS done_week,
            count(*) FILTER (WHERE status = 'done' AND completed_at >= CURRENT_DATE - 30)::int AS done_30d,
+           -- CUMPLIMIENTO: una sola ventana de 30 días, la misma para los dos lados.
+           --
+           -- La cuenta anterior dividía lo completado en 30 días por eso mismo MÁS las vencidas de
+           -- toda la historia. Medido: cinco tareas olvidadas de 2019 bajaban el número de 94% a
+           -- 71% sin que la finca cambiara nada de lo que hace hoy, y lo dejaban ahí para siempre.
+           -- La etiqueta ya decía «Cumplimiento (30 d)»: la promesa estaba hecha, el número no la
+           -- cumplía.
+           --
+           -- Ahora se pregunta lo que se lee: de lo que VENCIÓ en los últimos 30 días, cuánto se
+           -- hizo. Las canceladas quedan afuera de los dos lados —cancelar es decidir que no hacía
+           -- falta, no cumplir ni incumplir— y las que no tienen vencimiento tampoco entran, porque
+           -- no pueden llegar tarde.
+           --
+           -- El atraso viejo NO se pierde: vive en overdue, que es su propio indicador. Meterlo
+           -- acá hacía que un número tapara al otro.
+           count(*) FILTER (
+             WHERE status <> 'canceled' AND due_date IS NOT NULL
+               AND due_date::date BETWEEN CURRENT_DATE - 30 AND CURRENT_DATE
+           )::int AS vencian_30d,
+           count(*) FILTER (
+             WHERE status = 'done' AND due_date IS NOT NULL
+               AND due_date::date BETWEEN CURRENT_DATE - 30 AND CURRENT_DATE
+           )::int AS cumplidas_30d,
            round(avg((completed_at::date - due_date::date)) FILTER (
              WHERE status = 'done' AND completed_at >= CURRENT_DATE - 30 AND due_date IS NOT NULL AND completed_at::date > due_date::date
            ), 1)::float AS avg_delay_days
@@ -618,9 +779,11 @@ export class TaskService {
         [t],
       ),
     ]);
-    const done30 = totals?.done_30d ?? 0;
     const overdue = totals?.overdue ?? 0;
-    const compliancePct = done30 + overdue > 0 ? Math.round((100 * done30) / (done30 + overdue)) : null;
+    // `null` y no 100 cuando no venció nada: una finca sin tareas en el mes no cumplió el 100%, no
+    // tiene el dato. Un 100 inventado se lee como una felicitación.
+    const vencian = totals?.vencian_30d ?? 0;
+    const compliancePct = vencian > 0 ? Math.round((100 * (totals?.cumplidas_30d ?? 0)) / vencian) : null;
     return {
       overdue,
       critical_overdue: totals?.critical_overdue ?? 0,

@@ -4,10 +4,13 @@ import { SyncProvider, useSync } from '@/sync/SyncContext';
 import { AccountProvider } from '@/account/AccountContext';
 import { LoginScreen } from '@/components/LoginScreen';
 import { PushBridge } from '@/push/PushBridge';
-import { T } from '@/theme';
+import { ColaDeFotosProvider } from '@/media/ColaDeFotosContext';
+import { ErrorBoundary } from '@/errors/ErrorBoundary';
+import { useTheme } from '@/useTheme';
 
 function Gate() {
   const sync = useSync();
+  const T = useTheme();
   if (sync.status === 'login') return <LoginScreen />;
   return (
     <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: T.canvas } }}>
@@ -25,12 +28,29 @@ function Gate() {
 
 export default function RootLayout() {
   return (
-    <SyncProvider>
-      <AccountProvider>
-        <StatusBar style="dark" />
-        <PushBridge />
-        <Gate />
-      </AccountProvider>
-    </SyncProvider>
+    // Por FUERA de los providers a propósito: lo que puede fallar incluye al propio motor de
+    // sincronización, y un límite montado adentro se caería con él. Acá queda una pantalla de
+    // recuperación aunque no arranque nada más.
+    <ErrorBoundary>
+      <SyncProvider>
+        <AccountProvider>
+          {/*
+            `auto` y no `dark`: la barra de estado tiene que invertirse con el sistema. Estaba fija en
+            oscuro, así que en modo oscuro los iconos negros quedaban sobre un fondo negro —
+            invisibles.
+          */}
+          <StatusBar style="auto" />
+          <PushBridge />
+          {/*
+            Adentro del motor porque necesita su fetch autenticado y su almacenamiento, y por fuera
+            del Gate para que la cola se cargue del disco en el arranque —incluso sin señal— y no
+            se reinicie al navegar entre pantallas.
+          */}
+          <ColaDeFotosProvider>
+            <Gate />
+          </ColaDeFotosProvider>
+        </AccountProvider>
+      </SyncProvider>
+    </ErrorBoundary>
   );
 }

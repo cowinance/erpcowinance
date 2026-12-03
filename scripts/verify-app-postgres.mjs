@@ -16,8 +16,17 @@
  */
 import { execFileSync, spawn } from 'child_process';
 import { join } from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import pg from 'pg';
+
+/**
+ * Ruta del sistema → URL `file://` para poder importarla.
+ *
+ * `import()` espera un especificador, no una ruta: en Windows `C:\…` se interpreta como esquema de
+ * URL y falla con `ERR_UNSUPPORTED_ESM_URL_SCHEME`. Mismo motivo y misma solución que en
+ * `verify-rls.mjs`.
+ */
+const comoUrl = (ruta) => pathToFileURL(ruta).href;
 
 const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
 // Conexión al Postgres de pruebas. Por defecto el del docker-compose; en CI se apunta al service
@@ -106,7 +115,9 @@ await psql(
   DB,
 );
 
-execFileSync('npm', ['run', 'build', '-w', '@cowinance/api'], { cwd: ROOT, stdio: 'pipe' });
+// `shell: true` porque en Windows `npm` es `npm.cmd`: sin shell, `execFileSync` busca un
+// ejecutable llamado exactamente «npm», no lo encuentra y tira ENOENT. En POSIX no cambia nada.
+execFileSync('npm', ['run', 'build', '-w', '@cowinance/api'], { cwd: ROOT, stdio: 'pipe', shell: true });
 
 const api_proc = spawn(process.execPath, [join(ROOT, 'apps/api/dist/main.js')], {
   cwd: ROOT,
@@ -148,6 +159,11 @@ try {
   if (roleFlags === 'false|false') ok('la app sirve con un rol restringido (NOSUPERUSER NOBYPASSRLS → la RLS le aplica)');
   else bad('el rol de servicio puede saltear la RLS', `rolsuper|rolbypassrls = ${roleFlags}`);
 
+  // Y la app lo COMPROBÓ por su cuenta al arrancar, que es lo que protege a un despliegue donde
+  // nadie corre este script.
+  if (/sin SUPERUSER ni BYPASSRLS/.test(bootLog)) ok('la app verifica sus propios privilegios al arrancar y lo registra');
+  else bad('la guardia de privilegios no dejó rastro en el arranque', bootLog.slice(-400));
+
   if (/PostgreSQL real \(DATABASE_URL\)/.test(bootLog)) ok('arranca usando el driver de PostgreSQL (no PGlite)');
   else bad('no se confirmó el driver de PostgreSQL', bootLog.slice(0, 400));
 
@@ -155,23 +171,37 @@ try {
   if (rls) ok(`esquema + migraciones + seed aplicados (RLS en ${rls[1]} tablas)`);
   else bad('no se completó el arranque de la base', bootLog.slice(-600));
 
-  // Dos tenants distintos del seed demo.
-  const a = await api('/auth/login', { method: 'POST', body: { email: 'cowinance@gmail.com', password: 'cowinance' } });
-  const b = await api('/auth/login', { method: 'POST', body: { email: 'maria@elombu.com', password: 'ombu1234' } });
+  // Dos tenants distintos del seed demo. Las credenciales se IMPORTAN del seed compilado, igual
+  // que `rls.js`: escritas a mano acá, se separaron del seed cuando la finca de ejemplo pasó a ser
+  // venezolana y este script quedó autenticándose contra un usuario inexistente.
+  const { DEMO_ACCOUNTS } = await import(comoUrl(join(ROOT, 'apps/api/dist/db/seed.js')));
+  const a = await api('/auth/login', { method: 'POST', body: { email: DEMO_ACCOUNTS.a.email, password: DEMO_ACCOUNTS.a.password } });
+  const b = await api('/auth/login', { method: 'POST', body: { email: DEMO_ACCOUNTS.b.email, password: DEMO_ACCOUNTS.b.password } });
   const TA = a.json?.access_token;
   const TB = b.json?.access_token;
   if (TA && TB) ok('login de dos tenants distintos');
-  else bad('no se pudo autenticar', `A=${a.status} B=${b.status}`);
+  else bad('no se pudo autenticar', `A=${a.status} (${DEMO_ACCOUNTS.a.email}) B=${b.status} (${DEMO_ACCOUNTS.b.email})`);
 
   const listA = await api('/animals?limit=500', { token: TA });
   const listB = await api('/animals?limit=500', { token: TB });
   const idsA = new Set((listA.json?.data ?? []).map((x) => x.id));
   const idsB = new Set((listB.json?.data ?? []).map((x) => x.id));
-  if (idsA.size > 0 && idsB.size > 0) ok(`cada tenant ve su hato (A=${idsA.size}, B=${idsB.size})`);
+  const hayDatos = idsA.size > 0 && idsB.size > 0;
+  if (hayDatos) ok(`cada tenant ve su hato (A=${idsA.size}, B=${idsB.size})`);
   else bad('alguna lista vino vacía', `A=${idsA.size} B=${idsB.size}`);
 
+  /**
+   * La aserción MÁS IMPORTANTE del script, y la que estuvo pasando en verde por el motivo
+   * equivocado durante tres semanas: con el login de B roto su lista venía vacía, y la
+   * intersección de 66 ids contra un conjunto vacío da cero — «sin fuga» ✓, sin haber comparado
+   * nada. Un control que no puede fallar cuando su preparación se rompe es peor que no tenerlo,
+   * porque además tranquiliza.
+   *
+   * Por eso ahora exige tener los dos hatos: sin datos de ambos lados no hay veredicto.
+   */
   const overlap = [...idsA].filter((id) => idsB.has(id));
-  if (overlap.length === 0) ok('los hatos no se solapan (sin fuga en el listado)');
+  if (!hayDatos) bad('no se pudo comparar el solapamiento', 'una de las dos listas vino vacía: sin los dos hatos esta prueba no significa nada');
+  else if (overlap.length === 0) ok(`los hatos no se solapan (sin fuga en el listado; ${idsA.size} vs ${idsB.size} comparados)`);
   else bad('fuga cross-tenant en el listado', `${overlap.length} ids compartidos`);
 
   // La prueba fuerte: B conoce el id de A y aun así no lo alcanza.
@@ -200,6 +230,84 @@ try {
 } finally {
   stop();
 }
+
+// ── La guardia de privilegios, probada EN NEGATIVO ─────────────────────────────
+//
+// Que la app registre «sin SUPERUSER ni BYPASSRLS» cuando todo está bien no prueba gran cosa: un
+// `console.log` fijo pasaría igual. Lo que hay que demostrar es que la guardia DISPARA — que con un
+// rol capaz de saltear la RLS, la app de producción se NIEGA a arrancar.
+//
+// Se ejerce sobre BYPASSRLS y no sobre SUPERUSER a propósito: es el más fácil de conceder sin
+// darse cuenta (un `GRANT` de más, un rol heredado) y el que no salta a la vista revisando quién es
+// superusuario.
+console.log('\n\x1b[1m── Guardia de privilegios del rol de servicio\x1b[0m');
+
+/** Arranca el binario con el env dado y devuelve {code, log} cuando el proceso termina solo. */
+const bootUntilExit = (env, timeoutMs = 90_000) =>
+  new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(ROOT, 'apps/api/dist/main.js')], {
+      cwd: ROOT,
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let log = '';
+    p.stdout.on('data', (d) => (log += d));
+    p.stderr.on('data', (d) => (log += d));
+    const timer = setTimeout(() => {
+      try {
+        p.kill('SIGKILL');
+      } catch {}
+      resolve({ code: 'timeout', log });
+    }, timeoutMs);
+    p.on('exit', (code) => {
+      clearTimeout(timer);
+      resolve({ code, log });
+    });
+  });
+
+const PROD_ENV = {
+  DATABASE_URL: URL_APP,
+  DATABASE_ADMIN_URL: URL_ADMIN,
+  NODE_ENV: 'production',
+  SEED_DEMO: 'off',
+  PORT: String(PORT + 1),
+  EMAIL_PROVIDER: 'log',
+  // Producción exige clave propia (≥32, ≠ la de dev). Sin esto el proceso muere por OTRO motivo y
+  // la prueba diría «no arrancó» sin haber ejercido nada.
+  JWT_SECRET: 'clave-de-verificacion-suficientemente-larga-0123456789',
+};
+
+await psql(`ALTER ROLE app_user BYPASSRLS;`);
+try {
+  const flags = await psql(`select rolbypassrls::text from pg_roles where rolname='app_user'`);
+  if (flags !== 'true') bad('no se pudo conceder BYPASSRLS para la prueba', `rolbypassrls=${flags}`);
+
+  const caido = await bootUntilExit(PROD_ENV);
+  if (caido.code !== 0 && caido.code !== 'timeout' && /BYPASSRLS/.test(caido.log))
+    ok(`con BYPASSRLS la app de producción NO arranca (exit ${caido.code})`);
+  else bad('la app arrancó con un rol que saltea la RLS', `exit=${caido.code} ${caido.log.slice(-500)}`);
+
+  if (/ALTER ROLE app_user NOSUPERUSER NOBYPASSRLS/.test(caido.log))
+    ok('el mensaje trae el comando exacto para arreglarlo');
+  else bad('el mensaje de error no dice cómo corregirlo', caido.log.slice(-400));
+
+  // Y no llegó a tocar el esquema: la guardia corre ANTES del DDL, así que un despliegue mal
+  // configurado se detiene sin haber migrado a medias.
+  if (!/Migraciones pendientes/.test(caido.log)) ok('aborta ANTES de correr migraciones');
+  else bad('alcanzó a migrar antes de abortar', caido.log.slice(-400));
+} finally {
+  // Devolver el rol a su estado sano SIEMPRE: si esto no corre, la próxima corrida del script
+  // arrancaría con un rol privilegiado y las aserciones de aislamiento pasarían por la razón
+  // equivocada.
+  await psql(`ALTER ROLE app_user NOBYPASSRLS;`);
+}
+
+// Restituido: la app vuelve a arrancar. Cierra el ciclo — demuestra que lo que la frenaba era el
+// privilegio y no cualquier otra cosa del entorno de producción.
+const sano = await bootUntilExit({ ...PROD_ENV, PORT: String(PORT + 2) }, 25_000);
+if (sano.code === 'timeout' && /sin SUPERUSER ni BYPASSRLS/.test(sano.log))
+  ok('quitado el BYPASSRLS, la misma configuración arranca y sirve');
+else bad('la app no arrancó con el rol ya restringido', `exit=${sano.code} ${sano.log.slice(-500)}`);
 
 console.log(
   failures === 0

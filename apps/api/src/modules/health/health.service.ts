@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { createHash, randomUUID } from 'crypto';
-import { HealthApplicationError } from '@cowinance/domain';
+import { addFarmDays, asFarmDate, HealthApplicationError } from '@cowinance/domain';
 import { DbService, Q } from '../../db/db.service';
 import { insertAnimalEvent, requireAnimal } from '../../common/events';
 import { InventoryService } from '../inventory/inventory.service';
@@ -21,7 +21,13 @@ export class HealthService {
 
   /** Traduce los errores de dominio/lookup de los núcleos neutrales a HTTP. */
   private mapHealthError(e: unknown): never {
-    if (e instanceof HealthApplicationError) throw new ConflictException({ code: e.code, title: e.reason });
+    // `health.before_birth` es un dato MAL CARGADO —una fecha imposible— y no un conflicto con el
+    // estado del animal como «no está activo». 400 y no 409: lo que hay que corregir es lo que se
+    // escribió, no el mundo.
+    if (e instanceof HealthApplicationError)
+      throw e.code === 'health.before_birth'
+        ? new BadRequestException({ code: e.code, title: e.reason })
+        : new ConflictException({ code: e.code, title: e.reason });
     if (e instanceof HealthApplicationLookupError) {
       if (e.code === 'product.wrong_type') throw new BadRequestException({ code: e.code, title: e.reason });
       throw new NotFoundException({ code: e.code, title: e.reason });
@@ -59,9 +65,36 @@ export class HealthService {
     );
   }
 
+  /**
+   * Un retiro NEGATIVO desactiva la protección en silencio.
+   *
+   * `computeWithdrawal` suma los días a la fecha de aplicación: con −5, el retiro «termina» cinco
+   * días ANTES de aplicarse, y la consulta de retiros activos —que filtra por fecha futura— no
+   * devuelve nada. El animal figura libre para vender con el antibiótico todavía en el cuerpo.
+   *
+   * Un signo de menos mal tipeado, o una importación con la columna corrida, alcanzan. Y no hay
+   * ningún síntoma: la pantalla se ve igual de sana que con un producto sin retiro.
+   */
+  private validarProducto(body: any): void {
+    for (const [campo, etiqueta] of [
+      ['withdrawal_meat_days', 'de retiro de carne'],
+      ['withdrawal_milk_hours', 'de retiro de leche'],
+      ['default_dose', 'de la dosis por defecto'],
+    ] as const) {
+      const v = body?.[campo];
+      if (v === undefined || v === null || v === '') continue;
+      if (!Number.isFinite(Number(v)) || Number(v) < 0)
+        throw new BadRequestException({
+          code: 'product.invalid_number',
+          title: `El valor ${etiqueta} no puede ser negativo.`,
+        });
+    }
+  }
+
   async createProduct(body: any) {
     if (!body?.name || !body?.type)
       throw new BadRequestException({ code: 'product.missing_fields', title: 'name y type son obligatorios' });
+    this.validarProducto(body);
     if (body.inventory_item_id) await this.requireInventoryItem(body.inventory_item_id);
     return this.db.one(
       `INSERT INTO products_veterinary (tenant_id, name, type, active_ingredient, withdrawal_meat_days, withdrawal_milk_hours, default_dose, inventory_item_id, created_by)
@@ -72,6 +105,7 @@ export class HealthService {
 
   /** Edita un producto veterinario (incluye enlazar/desenlazar el ítem de inventario). */
   async updateProduct(id: string, body: any) {
+    this.validarProducto(body);
     const sets: string[] = [];
     const args: unknown[] = [id, this.db.tenant];
     const set = (col: string, val: unknown) => { args.push(val); sets.push(`${col} = $${args.length}`); };
@@ -110,7 +144,7 @@ export class HealthService {
       throw new BadRequestException({ code: 'vaccination.missing_fields', title: 'animal_id(s) y product_id son obligatorios' });
     const appliedAt = body.applied_at ?? new Date().toISOString();
     const nextDue = body.next_due_days
-      ? new Date(new Date(appliedAt).getTime() + Number(body.next_due_days) * 86400000).toISOString().slice(0, 10)
+      ? addFarmDays(asFarmDate(appliedAt, await this.db.timeZone()), Number(body.next_due_days))
       : (body.next_due_date ?? null);
     const baseKey = idempotencyKey ?? randomUUID();
 
@@ -178,7 +212,7 @@ export class HealthService {
     await this.requireDiagnosisOrProductValid('vaccine', body.product_id);
     const appliedAt = body.applied_at ?? new Date().toISOString();
     const nextDue = body.next_due_days
-      ? new Date(new Date(appliedAt).getTime() + Number(body.next_due_days) * 86400000).toISOString().slice(0, 10)
+      ? addFarmDays(asFarmDate(appliedAt, await this.db.timeZone()), Number(body.next_due_days))
       : (body.next_due_date ?? null);
     const animals = await this.resolveTargetAnimals(body);
     const baseKey = idempotencyKey ?? randomUUID();

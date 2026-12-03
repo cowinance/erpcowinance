@@ -4,14 +4,15 @@
  * los retiros y la fecha probable de parto se calculan EN el dispositivo.
  */
 import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSync, AnimalRow } from '@/sync/SyncContext';
 import { AnimalPickerLocal } from '@/components/AnimalPickerLocal';
-import { Button } from '@/components/ui';
-import { T } from '@/theme';
+import { FormScroll, Button } from '@/components/ui';
+import { useStyles, useTheme, type Theme } from '@/useTheme';
+import * as haptics from '@/lib/haptics';
 
 const TITLES: Record<string, string> = {
   vacunar: 'Vacunar',
@@ -39,10 +40,14 @@ function Segmented<V extends string>({
   value: V;
   onChange: (v: V) => void;
 }) {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
   return (
     <View style={{ flexDirection: 'row', gap: T.space['2'] }}>
       {options.map(([v, label]) => (
         <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ selected: value === v }}
           key={v}
           onPress={() => onChange(v)}
           style={[styles.segBtn, value === v && { borderColor: T.brand700, backgroundColor: T.brand100 }]}
@@ -55,6 +60,8 @@ function Segmented<V extends string>({
 }
 
 export default function CaptureForm() {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
   const { tipo } = useLocalSearchParams<{ tipo: string }>();
   const sync = useSync();
   const [animal, setAnimal] = useState<AnimalRow | null>(null);
@@ -115,6 +122,9 @@ export default function CaptureForm() {
       sync.captureNote(animal.id, note);
       msg = `Nota guardada para ${animal.tag}`;
     }
+    // Confirmación TÁCTIL, además del texto. Se carga parado en el corral, con una mano en el animal
+    // y muchas veces con guantes: la vibración es la única señal que llega sin mirar la pantalla.
+    haptics.ok();
     setSuccess(msg);
     setCount((c) => c + 1);
     setAnimal(null);
@@ -134,9 +144,9 @@ export default function CaptureForm() {
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: T.canvas }}>
-      <ScrollView contentContainerStyle={{ padding: T.space['4'], gap: 14 }}>
+      <FormScroll contentContainerStyle={{ padding: T.space['4'], gap: 14 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-          <Pressable onPress={() => router.back()} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}>
+          <Pressable accessibilityRole="button" onPress={() => router.back()} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}>
             <Ionicons name="chevron-back" size={18} color={T.ink2} />
             <Text style={{ fontSize: T.type.body, color: T.ink2 }}>Volver</Text>
           </Pressable>
@@ -169,6 +179,7 @@ export default function CaptureForm() {
             <View style={{ gap: T.space['2'] }}>
               {products.map((p) => (
                 <Pressable
+                  accessibilityRole="button"
                   key={p.id}
                   onPress={() => setProductId(p.id)}
                   style={[styles.productRow, productId === p.id && { borderColor: T.brand700, backgroundColor: T.brand100 }]}
@@ -223,6 +234,7 @@ export default function CaptureForm() {
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: T.space['2'] }}>
                   {bulls.map((b) => (
                     <Pressable
+                      accessibilityRole="button"
                       key={b.id}
                       onPress={() => setSireId(sireId === b.id ? null : b.id)}
                       style={[styles.segBtn, sireId === b.id && { borderColor: T.brand700, backgroundColor: T.brand100 }]}
@@ -298,7 +310,7 @@ export default function CaptureForm() {
               placeholder="Observación de campo…"
               placeholderTextColor={T.ink3}
               multiline
-              style={[styles.input, { height: 96, paddingTop: T.space['2.5'], textAlignVertical: 'top' }]}
+              style={[styles.input, { minHeight: 96, paddingTop: T.space['2.5'], textAlignVertical: 'top' }]}
             />
           </View>
         )}
@@ -314,15 +326,17 @@ export default function CaptureForm() {
         <Text style={{ fontSize: T.type.caption, color: T.ink3, textAlign: 'center' }}>
           Se guarda local y se sube solo al sincronizar.
         </Text>
-      </ScrollView>
+      </FormScroll>
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (T: Theme) =>
+  StyleSheet.create({
   label: { fontSize: T.type.label, fontWeight: '600', color: T.ink2, marginBottom: T.space['1.5'] },
   input: {
-    height: 44,
+    minHeight: T.control.base,
+    paddingVertical: T.control.padY,
     borderWidth: 1,
     borderColor: T.borderStrong,
     borderRadius: T.radiusSm,
@@ -333,7 +347,8 @@ const styles = StyleSheet.create({
   },
   segBtn: {
     flexGrow: 1,
-    height: 44,
+    minHeight: T.control.base,
+    paddingVertical: T.control.padY,
     borderWidth: 1,
     borderColor: T.borderStrong,
     borderRadius: T.radiusSm,

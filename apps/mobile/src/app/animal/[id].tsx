@@ -1,11 +1,12 @@
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { Pressable } from 'react-native';
 import { useSync } from '@/sync/SyncContext';
 import { Card } from '@/components/ui';
-import { T } from '@/theme';
+import { FotosDelAnimal } from '@/media/FotosDelAnimal';
+import { useSyncRefresh } from '@/components/refresh';
+import { useStyles, useTheme, type Theme } from '@/useTheme';
 
 const EVENT_LABELS: Record<string, string> = {
   birth: 'Nacimiento',
@@ -23,11 +24,15 @@ const EVENT_LABELS: Record<string, string> = {
 };
 
 export default function AnimalDetail() {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
   const { id } = useLocalSearchParams<{ id: string }>();
   const sync = useSync();
   const animal = sync.animal(id);
   const events = sync.animalEvents(id);
   const pregnancy = sync.openPregnancy(id);
+  // Antes del early return: un hook no puede quedar detrás de un `if`.
+  const refreshControl = useSyncRefresh();
 
   if (!animal) {
     return (
@@ -39,8 +44,8 @@ export default function AnimalDetail() {
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: T.canvas }}>
-      <ScrollView contentContainerStyle={{ padding: T.space['4'], gap: T.space['3'] }}>
-        <Pressable onPress={() => router.back()} style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}>
+      <ScrollView refreshControl={refreshControl} contentContainerStyle={{ padding: T.space['4'], gap: T.space['3'] }}>
+        <Pressable accessibilityRole="button" onPress={() => router.back()} style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}>
           <Ionicons name="chevron-back" size={16} color={T.ink2} />
           <Text style={{ fontSize: T.type.body, color: T.ink2 }}>Volver</Text>
         </Pressable>
@@ -74,6 +79,8 @@ export default function AnimalDetail() {
           </Card>
         </View>
 
+        <FotosDelAnimal animalId={animal.id} />
+
         <Card>
           <Text style={{ fontSize: T.type.subheading, fontWeight: '600', color: T.ink, marginBottom: T.space['2.5'] }}>
             Actividad de este dispositivo
@@ -102,7 +109,8 @@ export default function AnimalDetail() {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (T: Theme) =>
+  StyleSheet.create({
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: T.canvas },
   tag: { fontFamily: 'monospace', fontSize: 32, fontWeight: '700', color: T.ink },
   kpiLabel: { fontSize: T.type.label, color: T.ink2 },

@@ -20,10 +20,21 @@
  */
 import { readFileSync } from 'fs';
 import { join } from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import pg from 'pg';
 
 const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
+
+/**
+ * Módulo compilado a URL `file://` para poder importarlo.
+ *
+ * `import()` acepta un especificador, no una ruta del sistema. En POSIX una ruta absoluta empieza
+ * con `/` y el cargador la tolera; en Windows empieza con `C:\`, y ahí `C:` se lee como ESQUEMA de
+ * URL: `ERR_UNSUPPORTED_ESM_URL_SCHEME`. O sea que este script no corría en Windows — el CI no lo
+ * vio porque solo tiene runners Linux, y el job de Windows que se agregó tampoco, porque `verify:rls`
+ * necesita PostgreSQL y ese job no levanta ninguno.
+ */
+const comoUrl = (ruta) => pathToFileURL(ruta).href;
 // Cliente `pg` en vez de `docker exec psql`: así corre igual en local (docker-compose) y en CI
 // (service container), donde el contenedor no es accesible por nombre. PG_URL lo parametriza.
 const PG_URL = process.env.PG_URL ?? 'postgres://postgres:postgres@127.0.0.1:5434/postgres';
@@ -74,7 +85,9 @@ const tables = await run(dbUrl(DBT), `select count(*) from information_schema.ta
 console.log(`  esquema canónico cargado (${tables} tablas, PostGIS activo)`);
 
 // ── 2. Políticas: MISMA fuente que la app ──────────────────────────────────────
-const { rlsMigration, RLS_TABLES } = await import(join(ROOT, 'apps/api/dist/db/rls.js'));
+const { rlsMigration, RLS_TABLES, sharedCatalogMigration, SHARED_CATALOG_TABLES } = await import(
+  comoUrl(join(ROOT, 'apps/api/dist/db/rls.js'))
+);
 
 // El DDL canónico NO trae las tablas que la app crea en sus migraciones de arranque
 // (task_events, repro_protocol_assignments, clinical_cases, sync_row_state…). Se verifica sobre
@@ -93,6 +106,11 @@ const covered = RLS_TABLES.filter((t) => existing.includes(t));
 const skipped = RLS_TABLES.filter((t) => !existing.includes(t));
 await run(dbUrl(DBT), rlsMigration(covered));
 console.log(`  políticas aplicadas desde apps/api/src/db/rls.ts (${covered.length} tablas)`);
+// Catálogos con base común: política DISTINTA (ver SHARED_CATALOG_TABLES). Se aplica desde la misma
+// fuente y por el mismo motivo — si acá se escribiera a mano, se verificaría otra cosa.
+const catalogos = SHARED_CATALOG_TABLES.filter((t) => existing.includes(t));
+await run(dbUrl(DBT), sharedCatalogMigration(catalogos));
+console.log(`  políticas de catálogo compartido aplicadas (${catalogos.length} tablas)`);
 if (skipped.length) console.log(`  \x1b[2m${skipped.length} omitidas: las crea la app al arrancar, no el DDL canónico\x1b[0m`);
 console.log();
 
@@ -215,6 +233,232 @@ const notForced = await sqlT(`
 `);
 if (!notForced) ok('RLS FORZADA en todas (el owner tampoco la saltea)');
 else bad('RLS sin FORCE', notForced);
+
+// ── 5. PLANO DE PLATAFORMA ─────────────────────────────────────────────────────
+//
+// El panel del dueño de Cowinance lee A TRAVÉS de los tenants con una segunda policy permisiva
+// (`platform_read`, FOR SELECT) habilitada por el GUC `app.platform_read`. Es la única grieta
+// deliberada en el aislamiento, así que es la que más falta hace verificar sobre PostgreSQL real:
+// en PGlite (superusuario) ninguna policy se ejerce, y acá se está probando justo que la grieta
+// tenga la forma exacta que se diseñó y ni un milímetro más.
+console.log('\n\x1b[1m── Plano de plataforma (lectura global acotada)\x1b[0m');
+
+const { platformMigration, PLATFORM_READ_TABLES } = await import(comoUrl(join(ROOT, 'apps/api/dist/db/rls.js')));
+// Las tablas propias del plano (platform_admins/platform_audit_logs) nacen en la migración 0027,
+// que este script no corre: se crean acá con la forma mínima para poder ejercer su policy.
+await sqlT(`
+  CREATE TABLE IF NOT EXISTS platform_admins (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid NOT NULL, role varchar(32) NOT NULL,
+    mfa_required boolean NOT NULL DEFAULT true, created_at timestamptz NOT NULL DEFAULT now(),
+    disabled_at timestamptz, created_by uuid);
+  CREATE TABLE IF NOT EXISTS platform_audit_logs (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(), actor_user_id uuid, actor_email varchar(255),
+    actor_role varchar(32), action varchar(160) NOT NULL, outcome varchar(16) NOT NULL DEFAULT 'ok',
+    target_type varchar(64), target_id varchar(128), target_tenant_id uuid,
+    detail jsonb NOT NULL DEFAULT '{}', ip_address varchar(64), user_agent varchar(255),
+    occurred_at timestamptz NOT NULL DEFAULT now());
+  GRANT SELECT, INSERT, UPDATE, DELETE ON platform_admins, platform_audit_logs TO ${APP_ROLE};
+`);
+await sqlT(platformMigration());
+// Se repuebla `farms` de B: las aserciones D-F de arriba intentaron borrarla y conviene partir de
+// un estado conocido para contar filas de los dos tenants.
+await sqlT(`
+  INSERT INTO farms (tenant_id, company_id, name) VALUES ('${TB}','${TB.replace(/2/g, 'b')}','Finca B2')
+  ON CONFLICT DO NOTHING;
+`);
+
+// P1) Con el GUC de plataforma, se ven las fincas de TODOS los tenants — sin app.tenant_id.
+const global = await asAppT(`SET app.platform_read = 'on'; SELECT count(*) FROM farms;`);
+if (Number(global) >= 2) ok(`con app.platform_read → lectura global (${global} fincas de 2 tenants)`);
+else bad('el plano de plataforma no lee cross-tenant', `count=${global}`);
+
+// P2) SOLO alcanza a las tablas del allowlist. `weighings` no está: los datos operativos de la
+// finca siguen invisibles para el panel. Ésta es la aserción que impide que el allowlist crezca
+// por descuido.
+const fuera = await asAppT(`SET app.platform_read = 'on'; SELECT count(*) FROM weighings;`);
+if (fuera === '0') ok('las tablas fuera del allowlist siguen cerradas al panel (weighings → 0)');
+else bad('el panel lee tablas que no están en PLATFORM_READ_TABLES', `weighings=${fuera}`);
+
+// P3) LA aserción central de la fase 1: el panel NO PUEDE ESCRIBIR cross-tenant. La policy es
+// FOR SELECT, así que el INSERT solo puede pasar por `tenant_isolation`, que exige un
+// app.tenant_id que el plano de plataforma nunca fija. No es disciplina del código: es el motor.
+const escritura = await asAppTErr(`
+  SET app.platform_read = 'on';
+  INSERT INTO farms (tenant_id, company_id, name) VALUES ('${TA}','${TA.replace(/1/g, 'a')}','Finca del panel');
+`);
+if (escritura && /row-level security|violates/i.test(escritura)) ok('el panel NO puede escribir (policy FOR SELECT)');
+else bad('el panel pudo escribir cross-tenant', escritura ?? 'el INSERT no falló');
+
+// P4) Y tampoco puede modificar ni borrar lo ajeno.
+const updPanel = await asAppT(`SET app.platform_read = 'on'; UPDATE farms SET name='tocada' WHERE name='Finca A'; SELECT count(*) FROM farms WHERE name='tocada';`);
+if (updPanel === '0') ok('el panel NO puede modificar filas de ningún tenant');
+else bad('el panel modificó filas', `afectadas=${updPanel}`);
+
+// P5) El GUC de plataforma NO desactiva el aislamiento de tenant: una sesión de finca sigue viendo
+// lo suyo y nada más. Es lo que garantiza que agregar el panel no aflojó el ERP.
+const tenantIntacto = await asAppT(`SET app.tenant_id = '${TA}'; SELECT string_agg(name,',') FROM farms;`);
+if (tenantIntacto === 'Finca A') ok('con app.tenant_id (y sin el de plataforma) el aislamiento es el de siempre');
+else bad('la policy de plataforma alteró el aislamiento por tenant', `A ve: ${tenantIntacto}`);
+
+// P6) Las tablas PROPIAS del plano son invisibles desde una sesión de tenant. Sin esto, el ERP de
+// una finca podría enumerar a los administradores de Cowinance.
+await sqlT(`INSERT INTO platform_admins (user_id, role) VALUES ('${TA}','superadmin');`);
+const desdeTenant = await asAppT(`SET app.tenant_id = '${TA}'; SELECT count(*) FROM platform_admins;`);
+const desdePanel = await asAppT(`SET app.platform_read = 'on'; SELECT count(*) FROM platform_admins;`);
+if (desdeTenant === '0' && desdePanel === '1') ok('platform_admins: invisible desde el ERP, visible desde el panel');
+else bad('platform_admins mal aislada', `tenant=${desdeTenant} panel=${desdePanel}`);
+
+// ── FASE 2: la escritura acotada ──────────────────────────────────────────────
+//
+// El panel ya puede cambiar el plan de una suscripción. Lo que hay que demostrar es que esa grieta
+// tiene EXACTAMENTE el tamaño diseñado: una tabla, una operación, y bajo un GUC propio.
+console.log('\n\x1b[1m── Escritura del panel (fase 2)\x1b[0m');
+
+await sqlT(`
+  INSERT INTO plans (id, code, name, monthly_price_usd) VALUES
+    ('dddddddd-0000-0000-0000-00000000000d','prueba-rls','Plan de prueba',0)
+  ON CONFLICT (code) DO NOTHING;
+  INSERT INTO subscriptions (id, tenant_id, plan_id, billing_currency, current_period_start, current_period_end)
+  VALUES ('cccccccc-0000-0000-0000-00000000000c','${TA}','dddddddd-0000-0000-0000-00000000000d','ARS', CURRENT_DATE, CURRENT_DATE + 30)
+  ON CONFLICT DO NOTHING;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON plans, subscriptions TO ${APP_ROLE};
+`);
+
+// W1) Con el GUC de ESCRITURA, el panel actualiza la suscripción de cualquier tenant.
+const updPlan = await asAppT(`
+  SET app.platform_read = 'on'; SET app.platform_write = 'on';
+  UPDATE subscriptions SET status = 'active' WHERE tenant_id = '${TA}';
+  SELECT count(*) FROM subscriptions WHERE tenant_id = '${TA}' AND status = 'active';
+`);
+if (updPlan === '1') ok('con app.platform_write el panel actualiza subscriptions cross-tenant');
+else bad('el panel no pudo actualizar la suscripción', `count=${updPlan}`);
+
+// W2) LA aserción central: el GUC de LECTURA por sí solo NO alcanza para escribir. Es lo que hace
+// que las decenas de consultas del panel no corran con permiso de escritura latente.
+const soloLectura = await asAppT(`
+  SET app.platform_read = 'on';
+  UPDATE subscriptions SET status = 'canceled' WHERE tenant_id = '${TA}';
+  SELECT count(*) FROM subscriptions WHERE tenant_id = '${TA}' AND status = 'canceled';
+`);
+if (soloLectura === '0') ok('con SOLO el GUC de lectura, el UPDATE no alcanza ninguna fila');
+else bad('leer alcanzaba para escribir', `filas cambiadas=${soloLectura}`);
+
+// W3) La escritura NO se derrama a las demás tablas del allowlist: `animals` y `billing_payments`
+// siguen siendo de lectura aunque el GUC de escritura esté puesto.
+const derrame = await asAppT(`
+  SET app.platform_read = 'on'; SET app.platform_write = 'on';
+  UPDATE farms SET name = 'renombrada por el panel' WHERE tenant_id = '${TB}';
+  SELECT count(*) FROM farms WHERE name = 'renombrada por el panel';
+`);
+if (derrame === '0') ok('la escritura NO se derrama: farms sigue siendo de solo lectura');
+else bad('el panel escribió en una tabla fuera de PLATFORM_WRITE_TABLES', `filas=${derrame}`);
+
+// W4) Y es FOR UPDATE: no puede crear ni borrar suscripciones.
+const insertar = await asAppTErr(`
+  SET app.platform_read = 'on'; SET app.platform_write = 'on';
+  INSERT INTO subscriptions (tenant_id, plan_id, billing_currency, current_period_start, current_period_end)
+  VALUES ('${TB}','dddddddd-0000-0000-0000-00000000000d','ARS', CURRENT_DATE, CURRENT_DATE + 30);
+`);
+if (insertar && /row-level security|violates/i.test(insertar)) ok('el panel NO puede CREAR suscripciones (la policy es FOR UPDATE)');
+else bad('el panel pudo insertar una suscripción', insertar ?? 'el INSERT no falló');
+
+const borrado = await asAppT(`
+  SET app.platform_read = 'on'; SET app.platform_write = 'on';
+  DELETE FROM subscriptions WHERE tenant_id = '${TA}';
+  SELECT count(*) FROM subscriptions WHERE tenant_id = '${TA}';
+`);
+if (borrado === '1') ok('el panel NO puede BORRAR suscripciones');
+else bad('el panel borró una suscripción', `quedan=${borrado}`);
+
+// W5) Y una sesión de TENANT no hereda nada de esto: sigue viendo y tocando solo lo suyo.
+const tenantSigueAcotado = await asAppT(`
+  SET app.tenant_id = '${TB}';
+  UPDATE subscriptions SET status = 'canceled' WHERE tenant_id = '${TA}';
+  SELECT count(*) FROM subscriptions WHERE tenant_id = '${TA}' AND status = 'canceled';
+`);
+if (tenantSigueAcotado === '0') ok('un tenant no puede tocar la suscripción de otro (sin cambios)');
+else bad('la policy de escritura aflojó el aislamiento entre tenants', `filas=${tenantSigueAcotado}`);
+
+// P7) Y el GUC no sobrevive a la transacción: la conexión vuelve al pool sin permisos de panel.
+const trasTxPanel = await asAppT(
+  `BEGIN; SELECT set_config('app.platform_read','on',true); COMMIT; SELECT count(*) FROM farms;`,
+);
+if (trasTxPanel === '0') ok("tras cerrar la tx el GUC de plataforma queda en '' → 0 filas");
+else bad('el contexto de plataforma sobrevivió a su transacción', `count=${trasTxPanel}`);
+
+// ── Catálogos con BASE COMÚN (breeds, diagnoses…) ──────────────────────────────
+//
+// Son el caso que la política estándar NO sabe expresar: `tenant_id` nullable, donde NULL es la
+// base que comparten todas las fincas. Hasta ahora quedaban EXENTAS, o sea literalmente sin RLS, y
+// eso es lo que estas aserciones existen para que no vuelva a pasar: lo que hay que demostrar no es
+// que aíslan (eso ya se probó arriba sobre farms), sino que aíslan SIN esconder la base común —
+// porque el error fácil, al ver una tabla sin política, es meterla en RLS_TABLES y vaciar el
+// catálogo de todo el mundo sin que nada falle.
+console.log('\n\x1b[1m── Catálogos con base común (razas, diagnósticos)\x1b[0m');
+
+await sqlT(`
+  INSERT INTO species (id, code, name) VALUES ('cccccccc-0000-0000-0000-00000000000c','bovino','Bovino');
+  INSERT INTO breeds (tenant_id, species_id, code, name) VALUES
+    (NULL,'cccccccc-0000-0000-0000-00000000000c','brahman','Brahman'),
+    ('${TA}','cccccccc-0000-0000-0000-00000000000c','propia_a','Mestizo de A'),
+    ('${TB}','cccccccc-0000-0000-0000-00000000000c','propia_b','Mestizo de B');
+`);
+
+// K1) El tenant A ve la base común MÁS lo suyo. Ni más ni menos.
+const veA = await asAppT(`SET app.tenant_id = '${TA}'; SELECT string_agg(name, ',' ORDER BY name) FROM breeds;`);
+if (veA === 'Brahman,Mestizo de A') ok(`tenant A ve la base común y lo suyo (${veA})`);
+else bad('la visibilidad del catálogo no es la esperada', `A ve: ${veA}`);
+
+// K2) Y NO ve la raza propia de B — la fuga que la exención dejaba abierta.
+if (!(veA ?? '').includes('Mestizo de B')) ok('tenant A NO ve la raza propia de B');
+else bad('fuga cross-tenant en un catálogo compartido', `A ve: ${veA}`);
+
+// K3) SIN tenant en contexto se ve la base común y NADA de ninguna finca. Acá el fail-closed no es
+// "cero filas": es "solo lo global", que es justo lo que el arranque necesita para sembrar.
+const sinTenant = await asAppT(`SELECT string_agg(name, ',' ORDER BY name) FROM breeds;`);
+if (sinTenant === 'Brahman') ok('sin app.tenant_id → solo la base común, nada de ninguna finca');
+else bad('sin tenant el catálogo no se acota a lo global', `se ve: ${sinTenant}`);
+
+// K4) Escribir en el catálogo de otra finca: rechazado.
+const errCat = await asAppTErr(`
+  SET app.tenant_id = '${TA}';
+  INSERT INTO breeds (tenant_id, species_id, code, name)
+  VALUES ('${TB}','cccccccc-0000-0000-0000-00000000000c','intrusa','Raza intrusa');
+`);
+if (errCat && /row-level security|violates/i.test(errCat)) ok('escribir en el catálogo de otra finca → rechazado');
+else bad('se pudo escribir en el catálogo de otro tenant', errCat ?? 'el INSERT no falló');
+
+// K5) Una finca NO puede agregar a la base COMÚN. Si pudiera, le estaría metiendo una raza en el
+// desplegable a todos los demás clientes.
+const errGlobal = await asAppTErr(`
+  SET app.tenant_id = '${TA}';
+  INSERT INTO breeds (tenant_id, species_id, code, name)
+  VALUES (NULL,'cccccccc-0000-0000-0000-00000000000c','colada','Raza colada en la base común');
+`);
+if (errGlobal && /row-level security|violates/i.test(errGlobal)) ok('una finca NO puede agregar a la base común');
+else bad('una finca pudo escribir una fila global', errGlobal ?? 'el INSERT no falló');
+
+// K6) Y NO puede BORRAR la base común. Ésta es la aserción que justifica el `USING` de la política
+// de escritura: la de lectura hace visibles las filas globales, y sin `USING` propio un DELETE las
+// alcanzaría. Una finca borrándole las 21 razas base a toda la plataforma.
+const borraGlobal = await asAppT(`
+  SET app.tenant_id = '${TA}';
+  DELETE FROM breeds WHERE tenant_id IS NULL;
+  SELECT count(*) FROM breeds WHERE tenant_id IS NULL;
+`);
+if (borraGlobal === '1') ok('una finca NO puede borrar la base común (el DELETE no la alcanza)');
+else bad('una finca borró filas de la base común', `quedan=${borraGlobal}`);
+
+// K7) Pero el ARRANQUE sí puede sembrarla: sin tenant en contexto, insertar global funciona. Esto
+// es `bootstrapCatalogs`, que corre por la conexión de SERVICIO antes de que exista ninguna finca.
+// Sin esta mitad de la política, la app no arranca en producción — y sí en desarrollo, donde PGlite
+// es superusuario y saltea la RLS. El peor modo de falla posible.
+const siembra = await asAppTErr(`
+  INSERT INTO breeds (tenant_id, species_id, code, name)
+  VALUES (NULL,'cccccccc-0000-0000-0000-00000000000c','sembrada','Raza de la base común');
+`);
+if (!siembra) ok('sin tenant en contexto, sembrar la base común funciona (bootstrapCatalogs)');
+else bad('el arranque no podría sembrar los catálogos globales', siembra);
 
 console.log(
   failures === 0

@@ -9,13 +9,15 @@
  * local); la asignación a terceros vive en la web.
  */
 import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { useSync, TaskRow } from '@/sync/SyncContext';
-import { Button } from '@/components/ui';
-import { T } from '@/theme';
+import { useSync } from '@/sync/SyncContext';
+import { FormScroll, Button } from '@/components/ui';
+import { useSyncRefresh } from '@/components/refresh';
+import { useStyles, useTheme, type Theme } from '@/useTheme';
+import { farmToday, addFarmDays } from '../lib/date';
 
 const PRIORITIES: [string, string][] = [
   ['low', 'Baja'],
@@ -50,9 +52,11 @@ const RESCHEDULE: { label: string; days: number | null }[] = [
   { label: '+7 d', days: 7 },
   { label: 'Sin fecha', days: null },
 ];
-const dateIn = (days: number) => new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+const dateIn = (days: number) => addFarmDays(farmToday(), days);
 
 export default function TareasScreen() {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
   const sync = useSync();
   const [title, setTitle] = useState('');
   const [priority, setPriority] = useState('normal');
@@ -61,13 +65,16 @@ export default function TareasScreen() {
   const [tick, setTick] = useState(0); // fuerza re-lectura de sync.tasks() tras cada acción
 
   const refresh = () => setTick((n) => n + 1);
+  // Esta pantalla re-lee `sync.tasks()` por `tick`, así que después del sync hay que moverlo: sin
+  // eso bajarían tareas nuevas y la lista seguiría mostrando las de antes.
+  const refreshControl = useSyncRefresh(refresh);
   const all = sync.tasks();
   const myId = sync.userId;
   // Abiertas = pendientes + en curso (el estado in_progress llegó con la mejora de Tareas).
   const open = all.filter((t) => t.status === 'pending' || t.status === 'in_progress');
   const visible = mineOnly && myId ? open.filter((t) => t.assigned_to === myId) : open;
   const doneSession = all.filter((t) => t.status === 'done');
-  const today = new Date().toISOString().slice(0, 10);
+  const today = farmToday();
   const mineCount = myId ? open.filter((t) => t.assigned_to === myId).length : 0;
 
   function create() {
@@ -86,9 +93,9 @@ export default function TareasScreen() {
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: T.canvas }} key={tick}>
-      <ScrollView contentContainerStyle={{ padding: T.space['4'], gap: 14 }}>
+      <FormScroll refreshControl={refreshControl} contentContainerStyle={{ padding: T.space['4'], gap: 14 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-          <Pressable onPress={() => router.back()} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}>
+          <Pressable accessibilityRole="button" onPress={() => router.back()} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: T.space['1'] }}>
             <Ionicons name="chevron-back" size={18} color={T.ink2} />
             <Text style={{ fontSize: T.type.body, color: T.ink2 }}>Volver</Text>
           </Pressable>
@@ -107,7 +114,7 @@ export default function TareasScreen() {
             ].map((f) => {
               const sel = mineOnly === f.on;
               return (
-                <Pressable key={f.label} onPress={() => setMineOnly(f.on)} style={[styles.chip, sel && styles.chipSel]}>
+                <Pressable accessibilityRole="button" key={f.label} onPress={() => setMineOnly(f.on)} style={[styles.chip, sel && styles.chipSel]}>
                   <Text style={[styles.chipText, sel && { color: T.brand700 }]}>{f.label}</Text>
                 </Pressable>
               );
@@ -123,7 +130,7 @@ export default function TareasScreen() {
             {PRIORITIES.map(([v, label]) => {
               const sel = priority === v;
               return (
-                <Pressable key={v} onPress={() => setPriority(v)} style={[styles.chip, sel && styles.chipSel]}>
+                <Pressable accessibilityRole="button" key={v} onPress={() => setPriority(v)} style={[styles.chip, sel && styles.chipSel]}>
                   <Text style={[styles.chipText, sel && { color: T.brand700 }]}>{label}</Text>
                 </Pressable>
               );
@@ -167,11 +174,11 @@ export default function TareasScreen() {
                           </View>
                           {meta.length > 0 && <Text style={styles.itemMeta}>{meta.join(' · ')}</Text>}
                         </View>
-                        <Pressable onPress={() => act(() => sync.captureTaskComplete(t.id))} style={styles.completeBtn} hitSlop={6}>
+                        <Pressable accessibilityRole="button" onPress={() => act(() => sync.captureTaskComplete(t.id))} style={styles.completeBtn} hitSlop={6}>
                           <Ionicons name="checkmark" size={16} color={T.success} />
                           <Text style={{ fontSize: T.type.label, fontWeight: '600', color: T.success }}>Completar</Text>
                         </Pressable>
-                        <Pressable onPress={() => setExpanded(isOpen ? null : t.id)} hitSlop={8} style={{ paddingHorizontal: T.space['1'] }}>
+                        <Pressable accessibilityRole="button" onPress={() => setExpanded(isOpen ? null : t.id)} hitSlop={8} style={{ paddingHorizontal: T.space['1'] }}>
                           <Ionicons name={isOpen ? 'chevron-up' : 'ellipsis-horizontal'} size={18} color={T.ink3} />
                         </Pressable>
                       </View>
@@ -180,13 +187,14 @@ export default function TareasScreen() {
                         <View style={styles.actions}>
                           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: T.space['2'] }}>
                             {t.status === 'pending' && (
-                              <Pressable onPress={() => act(() => sync.captureTaskStart(t.id))} style={styles.actionChip}>
+                              <Pressable accessibilityRole="button" onPress={() => act(() => sync.captureTaskStart(t.id))} style={styles.actionChip}>
                                 <Ionicons name="play" size={13} color={T.brand700} />
                                 <Text style={styles.actionText}>Iniciar</Text>
                               </Pressable>
                             )}
                             {myId && (
                               <Pressable
+                                accessibilityRole="button"
                                 onPress={() => act(() => sync.captureTaskAssign(t.id, t.assigned_to === myId ? null : myId))}
                                 style={styles.actionChip}
                               >
@@ -194,7 +202,7 @@ export default function TareasScreen() {
                                 <Text style={styles.actionText}>{t.assigned_to === myId ? 'Quitarme' : 'Asignarme'}</Text>
                               </Pressable>
                             )}
-                            <Pressable onPress={() => act(() => sync.captureTaskCancel(t.id))} style={styles.actionChip}>
+                            <Pressable accessibilityRole="button" onPress={() => act(() => sync.captureTaskCancel(t.id))} style={styles.actionChip}>
                               <Ionicons name="close" size={13} color={T.danger} />
                               <Text style={[styles.actionText, { color: T.danger }]}>Cancelar</Text>
                             </Pressable>
@@ -203,6 +211,7 @@ export default function TareasScreen() {
                           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: T.space['2'] }}>
                             {RESCHEDULE.map((r) => (
                               <Pressable
+                                accessibilityRole="button"
                                 key={r.label}
                                 onPress={() => act(() => sync.captureTaskReschedule(t.id, r.days === null ? null : dateIn(r.days)))}
                                 style={styles.actionChip}
@@ -233,16 +242,18 @@ export default function TareasScreen() {
         )}
 
         <Text style={{ fontSize: T.type.caption, color: T.ink3, textAlign: 'center' }}>Se guarda local y se sube al sincronizar.</Text>
-      </ScrollView>
+      </FormScroll>
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (T: Theme) =>
+  StyleSheet.create({
   label: { fontSize: T.type.label, fontWeight: '600', color: T.ink2 },
   group: { fontSize: T.type.caption, fontWeight: '600', letterSpacing: 0.5, color: T.ink3, textTransform: 'uppercase' },
   input: {
-    height: 44,
+    minHeight: T.control.base,
+    paddingVertical: T.control.padY,
     borderWidth: 1,
     borderColor: T.borderStrong,
     borderRadius: T.radiusSm,
