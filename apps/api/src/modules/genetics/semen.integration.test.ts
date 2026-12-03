@@ -44,6 +44,38 @@ describe('genetics — semen', () => {
     await expect(svc.create({ batch_code: 'X', sire_id: '00000000-0000-0000-0000-000000000000' })).rejects.toMatchObject({ status: 404 });
   });
 
+  it('acepta una raza de la BASE COMÚN del catálogo, y rechaza la de otra finca', async () => {
+    // Las 21 razas que siembra el arranque tienen `tenant_id` NULL (base común, ver
+    // SHARED_CATALOG_TABLES en db/rls.ts). `requireRef` las validaba con `tenant_id = $tenant`, así
+    // que elegir cualquiera de ellas —todas las que ve una finca nueva— daba 404 «Raza no
+    // encontrada». Sin el arreglo, este primer caso falla.
+    const global = (
+      await db.query<{ id: string }>(`SELECT id FROM breeds WHERE tenant_id IS NULL AND deleted_at IS NULL LIMIT 1`)
+    )[0];
+    expect(global).toBeDefined(); // si la base común estuviera vacía, el test no probaría nada
+    const b: any = await svc.create({ batch_code: 'RAZA-GLOBAL', sire_name_external: 'Bull', breed_id: global.id });
+    expect(b.breed_id).toBe(global.id);
+
+    // Y el otro lado sigue cerrado: una raza propia de OTRA finca no se acepta. El arreglo amplía
+    // el alcance a la base común, no lo abre a los catálogos ajenos.
+    const otroTenant = (
+      await db.query<{ id: string }>(`SELECT id FROM organizations WHERE id <> $1 LIMIT 1`, [db.tenant])
+    )[0];
+    if (otroTenant) {
+      const ajena = (
+        await db.query<{ id: string }>(
+          `INSERT INTO breeds (tenant_id, species_id, code, name)
+           VALUES ($1, (SELECT species_id FROM breeds WHERE id = $2), 'raza_ajena', 'Raza de otra finca')
+           RETURNING id`,
+          [otroTenant.id, global.id],
+        )
+      )[0];
+      await expect(
+        svc.create({ batch_code: 'RAZA-AJENA', sire_name_external: 'Bull', breed_id: ajena.id }),
+      ).rejects.toMatchObject({ status: 404 });
+    }
+  });
+
   it('toro externo por nombre (sin sire_id)', async () => {
     const b: any = await svc.create({ batch_code: 'EXT-1', sire_name_external: 'Bull USA 88', straws_available: 5 });
     expect(b.sire_name_external).toBe('Bull USA 88');

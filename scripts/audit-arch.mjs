@@ -409,6 +409,136 @@ gate(
 if (mobileOver.length > 0)
   console.log(dim('    cortá por las costuras que el archivo ya tiene; ver store-queries y capture-actions, extraídos de SyncContext.'));
 
+// Gate 5: toda tabla con `tenant_id` está CLASIFICADA en rls.ts.
+//
+// POR QUÉ ESTE GATE EXISTE. El fallo que cubre no se parece a un bug: se parece a nada. Una tabla
+// nueva con `tenant_id` que nadie agrega a `RLS_TABLES` queda sin aislamiento, y como en desarrollo
+// PGlite conecta como SUPERUSUARIO —que saltea toda RLS—, la suite pasa, la app funciona y el
+// síntoma aparece recién en producción con un cliente viendo los datos de otro. O sea: hasta ahora
+// OLVIDARSE no rompía nada visible. Eso es lo que esto cambia.
+//
+// Se midió el 2026-12-02: siete tablas con `tenant_id` estaban fuera de la lista (roles,
+// user_role_assignments, exchange_rates, breeds, diagnoses, market_prices, courses). Seis eran
+// decisiones correctas sin escribir, y ninguna se distinguía de un descuido.
+//
+// POR QUÉ ESTÁTICO. El guardarraíl de la suite (rls-coverage.guardrail.integration.test.ts) prueba
+// lo mismo mejor —mira las policies REALES en la base— pero necesita arrancar PGlite y aplicar 34
+// migraciones. Este corre sobre texto en milisegundos y falla con el nombre de la tabla y qué hacer,
+// que es lo que hace falta en el momento de agregarla. Los dos se complementan: éste atrapa el
+// olvido al escribir la migración, aquél comprueba que lo aplicado sea lo declarado.
+//
+// Hay CUATRO destinos válidos, y el cuarto no es una lista: una policy BESPOKE creada en la propia
+// migración (import_batches, notification_deliveries: tenant + excepción de worker). Se reconocen
+// porque su policy usa `app.tenant_id`, la variable que la app fija de verdad — y no
+// `app.current_tenant`, que es la del DDL canónico y que la app NUNCA fija, o sea un deny-all que
+// NO cuenta como protección. Confundir las dos daría por aislada una tabla que devuelve cero filas.
+{
+  const rlsTs = readFileSync('apps/api/src/db/rls.ts', 'utf8');
+  const bloque = (inicio, cierre) => {
+    const i = rlsTs.indexOf(inicio);
+    if (i < 0) return null;
+    const j = rlsTs.indexOf(cierre, i);
+    return j < 0 ? null : rlsTs.slice(i + inicio.length, j);
+  };
+  // Los comentarios de rls.ts NOMBRAN tablas ('sync_devices', import_batches…) al explicar por qué
+  // están o no están. Sin quitarlos, una tabla mencionada en una explicación contaría como
+  // declarada y el gate daría por clasificado justo lo que la explicación dice que no lo está.
+  const sinComentarios = (s) => (s ?? '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  const entradas = (s) => [...sinComentarios(s).matchAll(/'([a-z_][a-z0-9_]*)'/g)].map((m) => m[1]);
+
+  const declaradas = {
+    RLS_TABLES: entradas(bloque('export const RLS_TABLES = [', '\n];')),
+    SHARED_CATALOG_TABLES: entradas(bloque('export const SHARED_CATALOG_TABLES = [', '\n];')),
+    RLS_EXEMPT_TABLES: [
+      ...sinComentarios(bloque('export const RLS_EXEMPT_TABLES: Record<string, string> = {', '\n};'))
+        .matchAll(/^\s*([a-z_][a-z0-9_]*)\s*:/gm),
+    ].map((m) => m[1]),
+  };
+
+  // Las tablas con `tenant_id` se leen del SQL —el esquema canónico y las 34 migraciones—, que es
+  // la verdad sobre qué existe. Leerlas de la base exigiría una base.
+  const archivosSql = [
+    'packages/db/cowinance_schema.sql',
+    ...readdirSync('packages/db/migrations')
+      .filter((f) => f.endsWith('.sql'))
+      .sort()
+      .map((f) => join('packages/db/migrations', f)),
+  ];
+  const conTenant = new Set();
+  const bespoke = new Set();
+  for (const archivo of archivosSql) {
+    const sql = readFileSync(archivo, 'utf8');
+    for (const m of sql.matchAll(
+      /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([a-z_][a-z0-9_]*)"?\s*\(([\s\S]*?)\n\s*\);/gi,
+    ))
+      if (/^\s*"?tenant_id"?\s/im.test(m[2])) conTenant.add(m[1]);
+    for (const m of sql.matchAll(
+      /ALTER\s+TABLE\s+"?([a-z_][a-z0-9_]*)"?\s+ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?"?tenant_id"?/gi,
+    ))
+      conTenant.add(m[1]);
+    // Policy bespoke: se escribe en la migración y usa la variable que la app SÍ fija.
+    for (const m of sql.matchAll(
+      /CREATE\s+POLICY\s+\S+\s+ON\s+"?([a-z_][a-z0-9_]*)"?([\s\S]*?);/gi,
+    ))
+      if (m[2].includes('app.tenant_id')) bespoke.add(m[1]);
+  }
+
+  const todas = [...declaradas.RLS_TABLES, ...declaradas.SHARED_CATALOG_TABLES, ...declaradas.RLS_EXEMPT_TABLES];
+  const clasificada = (t) => todas.includes(t) || bespoke.has(t);
+  const sinClasificar = [...conTenant].filter((t) => !clasificada(t)).sort();
+  // En dos listas a la vez: `rlsMigration()` y `sharedCatalogMigration()` se pisarían la policy
+  // según el orden de aplicación, y el resultado dependería de cuál corrió última.
+  const duplicadas = [...conTenant]
+    .filter((t) => Object.values(declaradas).filter((l) => l.includes(t)).length > 1)
+    .sort();
+  // Una lista que nombra una tabla que no existe es una lista que nadie está leyendo.
+  const fantasma = todas.filter((t) => !conTenant.has(t)).sort();
+
+  const problemas = [
+    ...sinClasificar.map((t) => `${t}: sin clasificar`),
+    ...duplicadas.map((t) => `${t}: en dos listas`),
+    ...fantasma.map((t) => `${t}: declarada pero no existe`),
+  ];
+  gate(
+    `toda tabla con tenant_id clasificada en rls.ts (${conTenant.size} tablas)`,
+    problemas.length === 0,
+    problemas.length === 0
+      ? `${declaradas.RLS_TABLES.length} estándar · ${declaradas.SHARED_CATALOG_TABLES.length} catálogo · ${declaradas.RLS_EXEMPT_TABLES.length} exentas · ${bespoke.size} bespoke`
+      : problemas.slice(0, 5).join(' · '),
+  );
+  if (sinClasificar.length > 0)
+    console.log(
+      dim(
+        '    decidí y escribilo en apps/api/src/db/rls.ts: RLS_TABLES (lo normal) · ' +
+          'SHARED_CATALOG_TABLES (tenant_id nullable con base común) · RLS_EXEMPT_TABLES (con el motivo).',
+      ),
+    );
+
+  // La exención sin motivo es indistinguible del olvido, que es el problema entero. El motivo vive
+  // en rls.ts como DATO (el valor de la lista) para que se pueda comprobar que está.
+  const exentoBody = sinComentarios(
+    bloque('export const RLS_EXEMPT_TABLES: Record<string, string> = {', '\n};'),
+  );
+  // Se parte el bloque por sus claves en vez de buscar cada motivo con un regex propio: el valor
+  // son varios literales concatenados con `+` y en varias líneas, y un regex que intente abarcar
+  // eso falla justo en la última entrada (no la sigue otra clave).
+  const claves = [...exentoBody.matchAll(/^\s*([a-z_][a-z0-9_]*)\s*:/gm)];
+  const sinMotivo = claves
+    .filter((m, i) => {
+      const desde = m.index + m[0].length;
+      const hasta = claves[i + 1]?.index ?? exentoBody.length;
+      // Se cuentan solo letras, números y espacios: así la longitud mide EXPLICACIÓN y no comillas,
+      // signos de concatenación ni saltos de línea.
+      return exentoBody.slice(desde, hasta).replace(/[^\p{L}\p{N} ]/gu, '').trim().length < 40;
+    })
+    .map((m) => m[1]);
+  gate(
+    'cada exención de RLS tiene su motivo escrito',
+    sinMotivo.length === 0,
+    sinMotivo.length === 0 ? '' : sinMotivo.join(', '),
+  );
+}
+
 // ───────────────────────── QUALITY INDICATORS ─────────────────────────
 console.log(bold('\n══ QUALITY INDICATORS ') + dim('(informan — nunca bloquean; delta vs baseline)'));
 

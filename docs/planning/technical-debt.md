@@ -27,7 +27,9 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | [DT-12](#dt-12) | 14 especificaciones en `.docx` dentro del repositorio | Baja | Medio |
 | [DT-13](#dt-13) | `vitest` crítico: arreglarlo es un salto mayor | Baja | Medio |
 | [DT-14](#dt-14) | El DDL declara 9 columnas `geography` que nunca llegan a la base | Media | Medio |
-| [DT-15](#dt-15) | 7 tablas con `tenant_id` fuera de `RLS_TABLES`, sin razón escrita | **Alta** | Chico |
+| [DT-15](#dt-15) | ~~7 tablas con `tenant_id` fuera de `RLS_TABLES`, sin razón escrita~~ | **Resuelta** | — |
+| [DT-16](#dt-16) | `roles` no se puede aislar sin tocar el login | Baja | Medio |
+| [DT-17](#dt-17) | Borrar una organización publicaría su catálogo privado | Baja | Chico |
 | [DT-18](#dt-18) | Lo apartado sigue viéndose aplicado en el teléfono | Baja | Grande |
 | [DT-19](#dt-19) | La foto de un animal que el servidor no conoce exige un toque | Baja | Chico |
 
@@ -307,31 +309,82 @@ PostGIS de verdad.
 
 <a id="dt-15"></a>
 
-## DT-15 · 7 tablas con `tenant_id` fuera de `RLS_TABLES`, sin razón escrita
+## DT-15 · 7 tablas con `tenant_id` fuera de `RLS_TABLES` — **RESUELTA**
 
-Medido el 2 de diciembre de 2026 cruzando el esquema canónico contra `RLS_TABLES`:
+**Resuelta el 2 de diciembre de 2026.** Se leyó cómo se consulta cada una de las siete y quedaron
+clasificadas en `apps/api/src/db/rls.ts`, con el motivo al lado de la tabla:
 
-- El DDL declara **143 tablas**; **131** tienen columna `tenant_id`.
-- `RLS_TABLES` tiene **142 entradas**.
-- **7 tablas con `tenant_id` no están en la lista:** `roles`, `user_role_assignments`,
-  `exchange_rates`, `breeds`, `diagnoses`, `market_prices`, `courses`.
+- **Cinco son catálogos con base común** (`breeds`, `diagnoses`, `exchange_rates`, `market_prices`,
+  `courses`): `tenant_id` nullable, donde NULL es la base de todas las fincas. No podían llevar la
+  política estándar **ni quedarse sin ninguna**, y las dos cosas se midieron contra PostgreSQL real
+  en vez de deducirse: sin política, el tenant A ve el catálogo propio del B y además puede borrar
+  la base común de toda la plataforma; con la política estándar, la base común desaparece y
+  `bootstrapCatalogs` falla con «new row violates row-level security policy», o sea que la API no
+  arranca. Van en `SHARED_CATALOG_TABLES`, con dos políticas propias.
+- **`user_role_assignments`** ya tenía su decisión escrita en la migración 0008 (plano de identidad).
+- **`roles`** no puede llevar política de ninguna clase. Es el único residuo y queda como
+  [DT-16](#dt-16).
 
-AGENTS.md dice, sin matices, que «una tabla nueva con `tenant_id` va a esa lista; si no, queda sin
-aislar». Pero el propio AGENTS.md también dice que los catálogos extensibles por tenant —razas,
-diagnósticos— llevan `tenant_id` NULLABLE a propósito, donde NULL es la base común: ésos NO pueden
-tener la política estándar, porque filtraría la base común de todo el mundo.
+La sospecha que motivaba la tarea era correcta en lo esencial: de las cinco sin explicación, una
+—`breeds`— tenía además un **bug activo** por filtrar de más (`requireRef` de `semen.service`
+rechazaba con 404 las 21 razas sembradas, que son todas las que ve una finca nueva).
 
-**Lo que NO se verificó, y por eso esto es una tarea y no un hallazgo:** si las otras cinco están
-en el mismo caso, si sus consultas filtran por tenant a mano, o si alguna quedó afuera por olvido.
-Son dos cosas muy distintas y desde acá no se distinguen.
+Y se construyó la verificación que esta entrada pedía: `audit:arch` falla ahora si una tabla con
+`tenant_id` no está en ninguna de las tres listas, si está en dos, o si una exención no tiene
+motivo escrito. Corre sobre el DDL y las migraciones, descartando los comentarios antes de contar
+—que es el error que produjo el «143»—. Los tres modos de fallo se comprobaron provocándolos.
 
-Hace falta: leer cómo se consulta cada una, y después o agregarla a la lista, o escribir **en
-`rls.ts`** por qué no va. Hoy la ausencia de una tabla en esa lista no se distingue de un
-descuido, y es la clase de descuido que no rompe nada visible: produce una fuga entre clientes.
+---
 
-`npm run verify:rls` no lo detecta: comprueba que las tablas de la lista estén aisladas, no que la
-lista esté completa. Una verificación que lo cubriera —toda tabla con `tenant_id` o está en la
-lista o está en una lista de excepciones justificadas— sería el arreglo de fondo.
+<a id="dt-16"></a>
+
+## DT-16 · `roles` no se puede aislar sin tocar el login
+
+`roles` tiene `tenant_id` **nullable** —los 6 roles de sistema son globales y la columna existe para
+permitir roles a medida por finca— y **no lleva ninguna política**. No puede llevarla:
+`AuthService.assignmentsOf` y `assignmentOf` hacen `JOIN roles` durante el login, que es justo el
+momento en que todavía no se sabe de qué finca es el usuario. Con cualquier política filtrante, un
+rol a medida quedaría invisible en ese JOIN, la fila se caería y el usuario pasaría a «no tenés
+acceso».
+
+**Por qué es Baja y no Media.** Hoy *todos* los roles son globales, así que no hay nada que filtrar y
+no hay fuga real. El problema es la forma: la tabla está abierta, y el día que alguien use los roles
+a medida —la función para la que la columna es nullable— aparecen las dos caras a la vez, un rol de
+una finca visible desde otra y un login que se rompería si se intentara cerrar.
+
+**Qué lo resolvería:** resolver el tenant sin tocar `roles` (leer `user_role_assignments` primero y
+el rol después, ya con contexto), y entonces `roles` entra en `SHARED_CATALOG_TABLES` como los demás
+catálogos con base común. Es un cambio en el camino de login, que es el más delicado del sistema:
+no se hace de paso.
+
+El motivo está escrito en `RLS_EXEMPT_TABLES`, al lado de la tabla, no solo acá.
+
+---
+
+<a id="dt-17"></a>
+
+## DT-17 · Borrar una organización publicaría su catálogo privado
+
+Los seis catálogos con `tenant_id` nullable —`roles`, `breeds`, `diagnoses`, `courses`,
+`exchange_rates`, `market_prices`— tienen la FK así:
+
+```sql
+FOREIGN KEY ("tenant_id") REFERENCES "organizations" ("id") ON DELETE SET NULL
+```
+
+En esas tablas `tenant_id IS NULL` no significa «huérfano»: significa **base común, visible por
+todas las fincas**. O sea que borrar una organización no borra ni desvincula su catálogo privado:
+lo **promueve** a la base común. Las razas y los diagnósticos que una finca escribió pasarían a
+aparecer en el desplegable de todos los demás clientes.
+
+**Hoy es latente, no activo:** nada en el código hace `DELETE FROM organizations` (comprobado con
+grep sobre `apps`, `packages` y `scripts`); el panel de plataforma suspende y cancela, no borra. La
+nueva política de catálogo compartido tampoco lo frena, porque el `SET NULL` lo hace el motor al
+resolver la FK, no una consulta de la app.
+
+**Qué lo resolvería:** `ON DELETE CASCADE` en esas seis FKs (si la finca se va, su catálogo propio
+se va con ella), que es lo que la semántica de la columna pide. Es una migración chica; lo que no
+es chico es decidir si borrar una organización debe existir como operación.
 
 ---
 

@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { DbService, Q } from '../../db/db.service';
+import { SHARED_CATALOG_TABLES } from '../../db/rls';
 import { StrawsService } from './straws.service';
 import { batchUsability, motilityVerdict } from '@cowinance/domain';
 
@@ -264,10 +265,29 @@ export class SemenService {
     return { id, deleted: true };
   }
 
-  /** Valida que una referencia opcional exista y sea del tenant. */
+  /**
+   * Comprueba que una FK apunte a una fila que esta finca puede ver.
+   *
+   * `breeds` NO se puede validar con `tenant_id = $2` como el resto, y por eso el predicado sale de
+   * `SHARED_CATALOG_TABLES` en vez de estar escrito a mano: es un catálogo con BASE COMÚN, donde
+   * `tenant_id IS NULL` significa «de todas las fincas» (ver `db/rls.ts`). Con el filtro estricto,
+   * las 21 razas que siembra el arranque —o sea TODAS las que ofrece el desplegable de una finca
+   * nueva— devolvían 404 «Raza no encontrada» al crear una partida de semen. No lo cubría ningún
+   * test porque ninguno pasa `breed_id`. Los demás módulos que leen el catálogo (`herd`, `health`,
+   * `lab`) ya traían su `tenant_id IS NULL OR …`; éste quedó afuera.
+   *
+   * Tomarlo de la lista y no repetir la condición importa: el día que un catálogo entre o salga de
+   * esa lista, este validador acompaña el cambio en vez de quedar desfasado en silencio.
+   */
   private async requireRef(table: string, id: string | null | undefined, code: string, title: string) {
     if (!id) return;
-    const r = await this.db.one<{ id: string }>(`SELECT id FROM ${table} WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, [id, this.db.tenant]);
+    const alcance = SHARED_CATALOG_TABLES.includes(table)
+      ? '(tenant_id IS NULL OR tenant_id = $2)'
+      : 'tenant_id = $2';
+    const r = await this.db.one<{ id: string }>(
+      `SELECT id FROM ${table} WHERE id=$1 AND ${alcance} AND deleted_at IS NULL`,
+      [id, this.db.tenant],
+    );
     if (!r) throw new NotFoundException({ code, title });
   }
 }

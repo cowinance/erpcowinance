@@ -85,7 +85,9 @@ const tables = await run(dbUrl(DBT), `select count(*) from information_schema.ta
 console.log(`  esquema canónico cargado (${tables} tablas, PostGIS activo)`);
 
 // ── 2. Políticas: MISMA fuente que la app ──────────────────────────────────────
-const { rlsMigration, RLS_TABLES } = await import(comoUrl(join(ROOT, 'apps/api/dist/db/rls.js')));
+const { rlsMigration, RLS_TABLES, sharedCatalogMigration, SHARED_CATALOG_TABLES } = await import(
+  comoUrl(join(ROOT, 'apps/api/dist/db/rls.js'))
+);
 
 // El DDL canónico NO trae las tablas que la app crea en sus migraciones de arranque
 // (task_events, repro_protocol_assignments, clinical_cases, sync_row_state…). Se verifica sobre
@@ -104,6 +106,11 @@ const covered = RLS_TABLES.filter((t) => existing.includes(t));
 const skipped = RLS_TABLES.filter((t) => !existing.includes(t));
 await run(dbUrl(DBT), rlsMigration(covered));
 console.log(`  políticas aplicadas desde apps/api/src/db/rls.ts (${covered.length} tablas)`);
+// Catálogos con base común: política DISTINTA (ver SHARED_CATALOG_TABLES). Se aplica desde la misma
+// fuente y por el mismo motivo — si acá se escribiera a mano, se verificaría otra cosa.
+const catalogos = SHARED_CATALOG_TABLES.filter((t) => existing.includes(t));
+await run(dbUrl(DBT), sharedCatalogMigration(catalogos));
+console.log(`  políticas de catálogo compartido aplicadas (${catalogos.length} tablas)`);
 if (skipped.length) console.log(`  \x1b[2m${skipped.length} omitidas: las crea la app al arrancar, no el DDL canónico\x1b[0m`);
 console.log();
 
@@ -378,6 +385,80 @@ const trasTxPanel = await asAppT(
 );
 if (trasTxPanel === '0') ok("tras cerrar la tx el GUC de plataforma queda en '' → 0 filas");
 else bad('el contexto de plataforma sobrevivió a su transacción', `count=${trasTxPanel}`);
+
+// ── Catálogos con BASE COMÚN (breeds, diagnoses…) ──────────────────────────────
+//
+// Son el caso que la política estándar NO sabe expresar: `tenant_id` nullable, donde NULL es la
+// base que comparten todas las fincas. Hasta ahora quedaban EXENTAS, o sea literalmente sin RLS, y
+// eso es lo que estas aserciones existen para que no vuelva a pasar: lo que hay que demostrar no es
+// que aíslan (eso ya se probó arriba sobre farms), sino que aíslan SIN esconder la base común —
+// porque el error fácil, al ver una tabla sin política, es meterla en RLS_TABLES y vaciar el
+// catálogo de todo el mundo sin que nada falle.
+console.log('\n\x1b[1m── Catálogos con base común (razas, diagnósticos)\x1b[0m');
+
+await sqlT(`
+  INSERT INTO species (id, code, name) VALUES ('cccccccc-0000-0000-0000-00000000000c','bovino','Bovino');
+  INSERT INTO breeds (tenant_id, species_id, code, name) VALUES
+    (NULL,'cccccccc-0000-0000-0000-00000000000c','brahman','Brahman'),
+    ('${TA}','cccccccc-0000-0000-0000-00000000000c','propia_a','Mestizo de A'),
+    ('${TB}','cccccccc-0000-0000-0000-00000000000c','propia_b','Mestizo de B');
+`);
+
+// K1) El tenant A ve la base común MÁS lo suyo. Ni más ni menos.
+const veA = await asAppT(`SET app.tenant_id = '${TA}'; SELECT string_agg(name, ',' ORDER BY name) FROM breeds;`);
+if (veA === 'Brahman,Mestizo de A') ok(`tenant A ve la base común y lo suyo (${veA})`);
+else bad('la visibilidad del catálogo no es la esperada', `A ve: ${veA}`);
+
+// K2) Y NO ve la raza propia de B — la fuga que la exención dejaba abierta.
+if (!(veA ?? '').includes('Mestizo de B')) ok('tenant A NO ve la raza propia de B');
+else bad('fuga cross-tenant en un catálogo compartido', `A ve: ${veA}`);
+
+// K3) SIN tenant en contexto se ve la base común y NADA de ninguna finca. Acá el fail-closed no es
+// "cero filas": es "solo lo global", que es justo lo que el arranque necesita para sembrar.
+const sinTenant = await asAppT(`SELECT string_agg(name, ',' ORDER BY name) FROM breeds;`);
+if (sinTenant === 'Brahman') ok('sin app.tenant_id → solo la base común, nada de ninguna finca');
+else bad('sin tenant el catálogo no se acota a lo global', `se ve: ${sinTenant}`);
+
+// K4) Escribir en el catálogo de otra finca: rechazado.
+const errCat = await asAppTErr(`
+  SET app.tenant_id = '${TA}';
+  INSERT INTO breeds (tenant_id, species_id, code, name)
+  VALUES ('${TB}','cccccccc-0000-0000-0000-00000000000c','intrusa','Raza intrusa');
+`);
+if (errCat && /row-level security|violates/i.test(errCat)) ok('escribir en el catálogo de otra finca → rechazado');
+else bad('se pudo escribir en el catálogo de otro tenant', errCat ?? 'el INSERT no falló');
+
+// K5) Una finca NO puede agregar a la base COMÚN. Si pudiera, le estaría metiendo una raza en el
+// desplegable a todos los demás clientes.
+const errGlobal = await asAppTErr(`
+  SET app.tenant_id = '${TA}';
+  INSERT INTO breeds (tenant_id, species_id, code, name)
+  VALUES (NULL,'cccccccc-0000-0000-0000-00000000000c','colada','Raza colada en la base común');
+`);
+if (errGlobal && /row-level security|violates/i.test(errGlobal)) ok('una finca NO puede agregar a la base común');
+else bad('una finca pudo escribir una fila global', errGlobal ?? 'el INSERT no falló');
+
+// K6) Y NO puede BORRAR la base común. Ésta es la aserción que justifica el `USING` de la política
+// de escritura: la de lectura hace visibles las filas globales, y sin `USING` propio un DELETE las
+// alcanzaría. Una finca borrándole las 21 razas base a toda la plataforma.
+const borraGlobal = await asAppT(`
+  SET app.tenant_id = '${TA}';
+  DELETE FROM breeds WHERE tenant_id IS NULL;
+  SELECT count(*) FROM breeds WHERE tenant_id IS NULL;
+`);
+if (borraGlobal === '1') ok('una finca NO puede borrar la base común (el DELETE no la alcanza)');
+else bad('una finca borró filas de la base común', `quedan=${borraGlobal}`);
+
+// K7) Pero el ARRANQUE sí puede sembrarla: sin tenant en contexto, insertar global funciona. Esto
+// es `bootstrapCatalogs`, que corre por la conexión de SERVICIO antes de que exista ninguna finca.
+// Sin esta mitad de la política, la app no arranca en producción — y sí en desarrollo, donde PGlite
+// es superusuario y saltea la RLS. El peor modo de falla posible.
+const siembra = await asAppTErr(`
+  INSERT INTO breeds (tenant_id, species_id, code, name)
+  VALUES (NULL,'cccccccc-0000-0000-0000-00000000000c','sembrada','Raza de la base común');
+`);
+if (!siembra) ok('sin tenant en contexto, sembrar la base común funciona (bootstrapCatalogs)');
+else bad('el arranque no podría sembrar los catálogos globales', siembra);
 
 console.log(
   failures === 0
