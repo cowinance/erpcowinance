@@ -14,7 +14,7 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | | Deuda | Gravedad | Esfuerzo |
 |---|---|---|---|
 | [DT-1](#dt-1) | Fallos de escritura en SQLite sin diagnosticar | **Alta** | Desconocido |
-| [DT-2](#dt-2) | Un changeset rechazado tranca la cola para siempre | **Alta** | Medio |
+| [DT-2](#dt-2) | ~~Un changeset rechazado tranca la cola para siempre~~ | **Resuelta** | — |
 | [DT-3](#dt-3) | La web tiene 37.000 líneas y casi ninguna prueba | **Alta** | Grande |
 | [DT-4](#dt-4) | `nodemailer` con vulnerabilidad alta en producción | Media | Chico |
 | [DT-5](#dt-5) | Las fotos no tienen cola offline | Media | Medio |
@@ -28,6 +28,7 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | [DT-13](#dt-13) | `vitest` crítico: arreglarlo es un salto mayor | Baja | Medio |
 | [DT-14](#dt-14) | El DDL declara 9 columnas `geography` que nunca llegan a la base | Media | Medio |
 | [DT-15](#dt-15) | 7 tablas con `tenant_id` fuera de `RLS_TABLES`, sin razón escrita | **Alta** | Chico |
+| [DT-18](#dt-18) | Lo apartado sigue viéndose aplicado en el teléfono | Baja | Grande |
 
 ---
 
@@ -64,24 +65,40 @@ está perdiendo trabajo capturado; `cursor` o `meta` significa que el próximo s
 
 <a id="dt-2"></a>
 
-## DT-2 · Un changeset rechazado tranca la cola para siempre
+## DT-2 · Un changeset rechazado tranca la cola para siempre — **RESUELTA**
 
 Hallazgo **O-3** de la [auditoría del ciclo sin señal](../audits/auditoria-offline-2026-11-12.md).
+Cerrada con **[B-03](backlog.md)**: cuarentena por changeset.
 
-`assertPuedeEscribir` rechaza el push **completo** si una sola operación toca una tabla que el rol
-no puede escribir, y `sync.unsupported_op` hace lo mismo con una tabla sin handler. El cliente hace
-lo correcto —no borra la cola— y reintenta cada 60 segundos, para siempre, con el mismo resultado.
+**Lo que pasaba.** `assertPuedeEscribir` rechazaba el push **completo** si una sola operación
+tocaba una tabla que el rol no puede escribir, y `sync.unsupported_op` hacía lo mismo con una tabla
+sin handler. El cliente hacía lo correcto —no borrar la cola— y reintentaba cada 60 segundos, para
+siempre, con el mismo resultado.
 
 **La escena:** al operario le bajan el rol mientras está en el potrero. Ya había cargado un
-servicio reproductivo y después 40 pesadas. Al volver la señal el push da 403 y **las 40 pesadas,
-que sí tiene permiso de cargar, no suben nunca**.
+servicio reproductivo y después 40 pesadas. Al volver la señal el push daba 403 y **las 40
+pesadas, que sí tenía permiso de cargar, no subían nunca**. La única salida era `resetLocal`, que
+borra la base local con todo lo que no había subido.
 
-La política del servidor es correcta y está bien argumentada en el código. El problema es que el
-cliente **no tiene salida**: hoy la única es `resetLocal`, que borra todo lo que no subió.
+**Cómo quedó.** La política del servidor no cambió —sigue siendo changeset entero o nada—; lo que
+cambió es el alcance del rechazo:
 
-**Arreglo propuesto:** cuarentena por changeset. El servidor dice cuál rechazó y por qué con un
-código estable; el cliente lo aparta y sigue subiendo el resto; la pantalla de Sincronización lo
-muestra con su motivo y permite descartarlo con un acto explícito.
+- `clasificarChangesets` separa el push en aplicables y rechazados **antes** de abrir transacción,
+  y la respuesta trae `rejected: [{ seq, code, title, detail }]` con código estable.
+- Un rechazo que solo aparece al aplicar (un handler que no acepta ese `kind`) se atrapa por
+  changeset. Solo 400/403 **con código**: un 500 o un timeout se propagan, para que el cliente
+  reintente en vez de que alguien descarte trabajo sano.
+- El cliente lo mueve a una cuarentena que **sobrevive al reinicio** (tabla propia en SQLite) y
+  sigue subiendo el resto. No cuenta como pendiente: contarlo prometería un drenaje que no llega.
+- La pantalla de Sincronización lo muestra con su motivo, qué hacer, y dos salidas:
+  **Reintentar** (la causa se arregló) o **Descartar**, que pide dos toques.
+- El changeset apartado **no se registra** en `sync_changesets` (la transacción hace rollback
+  entera), así que el mismo `seq` se acepta al reintentarlo. Hay test de eso.
+
+**Lo que quedó afuera a propósito.** Apartar no deshace el efecto local: las operaciones ya se
+aplicaron al store cuando se capturaron y no hay historial para revertirlas, así que el teléfono
+muestra algo que el servidor no tiene. La pantalla lo dice con palabras en vez de fingir lo
+contrario. Revertir un `put` exigiría guardar el valor anterior por campo — ver [DT-18](#dt-18).
 
 ---
 
@@ -299,6 +316,33 @@ descuido, y es la clase de descuido que no rompe nada visible: produce una fuga 
 `npm run verify:rls` no lo detecta: comprueba que las tablas de la lista estén aisladas, no que la
 lista esté completa. Una verificación que lo cubriera —toda tabla con `tenant_id` o está en la
 lista o está en una lista de excepciones justificadas— sería el arreglo de fondo.
+
+---
+
+<a id="dt-18"></a>
+
+## DT-18 · Lo apartado sigue viéndose aplicado en el teléfono
+
+Descubierta al cerrar [DT-2](#dt-2). Un changeset en cuarentena **ya se aplicó al store local**: se
+aplicó en el momento de capturarlo, que es cómo la app es instantánea sin señal. Apartarlo lo saca
+de la cola de subida, no de la pantalla.
+
+**Consecuencia real.** Si a un veterinario le rechazan un diagnóstico de preñez por permisos, la
+ficha del animal en ESE teléfono sigue diciendo «preñada» aunque el servidor no lo sepa. Mientras
+el changeset esté en cuarentena, ese teléfono y el resto de la finca no coinciden.
+
+**Por qué no se arregló ahora.** Revertir una operación `put` exige guardar el valor anterior de
+cada campo — un historial que hoy no existe y que es un cambio de fondo en el store. Revertir un
+`event` es más simple (borrar la fila por id), pero arreglar la mitad fácil dejaría un
+comportamiento inconsistente entre las dos semánticas, que es peor que uno parejo y explicado.
+
+**Mitigación actual.** La pantalla de Sincronización lo dice en palabras: «en el teléfono lo seguís
+viendo cargado, pero el servidor no lo tiene». Un `resetLocal` o un cambio de finca rehidratan
+desde el servidor y la discrepancia desaparece.
+
+**Gravedad baja** porque lo apartado es, por definición, algo que el rol no debería haber podido
+capturar: la app ya oculta las capturas que el rol no permite usando las capacidades del bootstrap,
+así que llegar acá exige un cambio de rol a mitad de jornada o una app desactualizada.
 
 ---
 

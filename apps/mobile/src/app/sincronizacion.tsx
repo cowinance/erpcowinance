@@ -1,7 +1,8 @@
 /**
  * Estado de sincronización (móvil): qué está pendiente de subir (detalle
- * legible de la cola local, visible offline) y los conflictos del servidor
- * en revisión (requieren conexión) con resolución de un toque.
+ * legible de la cola local, visible offline), qué quedó APARTADO porque el
+ * servidor lo rechazó, y los conflictos del servidor en revisión (requieren
+ * conexión) con resolución de un toque.
  * "El usuario siempre sabe qué está pendiente" — doc Arquitectura §12.3.
  */
 import { useCallback, useEffect, useState } from 'react';
@@ -9,7 +10,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { useSync, ServerConflict } from '@/sync/SyncContext';
+import { useSync, type QuarantineItem, type ServerConflict } from '@/sync/SyncContext';
 import { Button, Card } from '@/components/ui';
 import { useSyncRefresh } from '@/components/refresh';
 import { borrarFallos, leerFallos } from '@/errors/crash-store';
@@ -21,6 +22,86 @@ const CONFLICT_LABEL: Record<string, string> = {
   duplicate: 'Duplicado',
   concurrent_update: 'Edición concurrente',
 };
+
+/**
+ * Qué hacer, en el idioma de quien lo lee. El código del servidor es estable y sirve para esto:
+ * traducirlo a una acción concreta. Sin esta línea, la persona ve un rechazo y no sabe si el
+ * problema es suyo, del teléfono o de la app — y la única salida que encuentra es descartar.
+ */
+const QUE_HACER: Record<string, string> = {
+  'sync.sin_permiso': 'Tu rol ya no puede cargar esto. Si te lo habilitan, reintentalo.',
+  'sync.unsupported_op': 'Esta versión de la app manda algo que el servidor no atiende. Actualizá la app y reintentalo.',
+  'sync.tabla_desconocida': 'Esta versión de la app manda algo que el servidor no atiende. Actualizá la app y reintentalo.',
+};
+
+/**
+ * Un changeset apartado, con las dos salidas que tiene: reintentarlo o descartarlo.
+ *
+ * Descartar pide dos toques, igual que resolver un conflicto. No es una formalidad: lo que se
+ * descarta es trabajo capturado en el campo y no hay forma de recuperarlo.
+ */
+function QuarantineRow({ q }: { q: QuarantineItem }) {
+  const T = useTheme();
+  const styles = useStyles(makeStyles);
+  const sync = useSync();
+  const [confirming, setConfirming] = useState(false);
+
+  // El contenido en palabras, que es cómo la persona reconoce su propio trabajo. El `seq` queda
+  // como último recurso: un changeset sin operaciones descriptibles no debería existir, pero si
+  // existe tiene que poder mostrarse igual.
+  const resumen = q.contenido.length ? q.contenido.map((c) => c.summary).join(' · ') : `Captura ${q.seq}`;
+  const tag = q.contenido.find((c) => c.tag)?.tag;
+
+  function descartar() {
+    if (!confirming) {
+      setConfirming(true);
+      setTimeout(() => setConfirming(false), 3000);
+      return;
+    }
+    sync.discardQuarantined(q.seq);
+  }
+
+  return (
+    <View style={styles.conflictRow}>
+      <Ionicons name="remove-circle-outline" size={18} color={T.danger} style={{ marginTop: T.space['0.5'] }} />
+      <View style={{ flex: 1, gap: T.space['0.5'] }}>
+        <Text style={{ fontSize: T.type.body, fontWeight: '600', color: T.ink }}>
+          {resumen}
+          {tag ? ` · caravana ${tag}` : ''}
+        </Text>
+        <Text style={{ fontSize: T.type.label, color: T.ink2 }}>{q.title}</Text>
+        {q.detail ? <Text style={{ fontSize: T.type.label, color: T.ink2 }}>{q.detail}</Text> : null}
+        {QUE_HACER[q.code] ? (
+          <Text style={{ fontSize: T.type.caption, color: T.ink3 }}>{QUE_HACER[q.code]}</Text>
+        ) : null}
+        <Text selectable style={{ fontSize: T.type.caption, color: T.ink3 }}>
+          Rechazado el {new Date(q.at).toLocaleString('es-AR')} · {q.code}
+        </Text>
+        <View style={{ flexDirection: 'row', gap: T.space['2'], marginTop: T.space['1'] }}>
+          {/* Reintentar funciona sin señal: vuelve a la cola y sube cuando haya. */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Reintentar ${resumen}`}
+            onPress={() => sync.retryQuarantined(q.seq)}
+            style={styles.resolveBtn}
+          >
+            <Text style={{ fontSize: T.type.caption, fontWeight: '600', color: T.ink2 }}>Reintentar</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={confirming ? `Confirmar que se descarta ${resumen}` : `Descartar ${resumen}`}
+            onPress={descartar}
+            style={[styles.resolveBtn, confirming && { borderColor: T.danger }]}
+          >
+            <Text style={{ fontSize: T.type.caption, fontWeight: '600', color: confirming ? T.danger : T.ink2 }}>
+              {confirming ? '¿Descartar para siempre?' : 'Descartar'}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+    </View>
+  );
+}
 
 function ConflictRow({ c, onResolved }: { c: ServerConflict; onResolved: () => void }) {
   const T = useTheme();
@@ -68,6 +149,7 @@ export default function SyncScreen() {
   const [conflictsError, setConflictsError] = useState('');
   const [crashes, setCrashes] = useState<CrashRecord[]>([]);
   const pending = sync.pendingDetail();
+  const apartados = sync.quarantineDetail();
   // Sin `extra`: el efecto de abajo ya depende de `sync.lastSyncAt`, que el sync actualiza, así que
   // los conflictos se recargan solos cuando el gesto termina.
   const refreshControl = useSyncRefresh();
@@ -120,6 +202,27 @@ export default function SyncScreen() {
             <Text style={{ fontSize: T.type.label, color: T.ink3, marginTop: T.space['1'] }}>
               {sync.falloDePersistencia.detalle}
             </Text>
+          </Card>
+        )}
+
+        {/*
+          Antes de la cola y no después: esto es lo único de esta pantalla que ESPERA UNA DECISIÓN.
+          La cola de abajo se drena sola; esto no se mueve hasta que alguien lo toque.
+
+          Solo aparece si hay algo, como la tarjeta de fallos: una que dice «ninguno» todos los
+          días entrena a ignorarla, y ésta tiene que llamar la atención el día que no está vacía.
+        */}
+        {apartados.length > 0 && (
+          <Card>
+            <Text style={[styles.cardTitle, { color: T.danger }]}>Apartado sin subir ({apartados.length})</Text>
+            <Text style={{ fontSize: T.type.caption, color: T.ink3, marginBottom: T.space['2'] }}>
+              El servidor rechazó esto y no lo va a aceptar por reintentarlo igual, así que salió de la cola
+              para que el resto sí suba. Queda acá hasta que vos decidas — nada se descarta solo. Ojo: en el
+              teléfono lo seguís viendo cargado, pero el servidor no lo tiene.
+            </Text>
+            {apartados.map((q) => (
+              <QuarantineRow key={q.seq} q={q} />
+            ))}
           </Card>
         )}
 

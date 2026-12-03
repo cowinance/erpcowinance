@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, HttpException, Injectable, NotFoundException } from '@nestjs/common';
 import type { Changeset, Op } from '@cowinance/sync-core';
 import { DbService } from '../../db/db.service';
 import { requestContext } from '../../common/request-context';
@@ -22,6 +22,20 @@ export interface PulledChangesetDto {
   id: string;
   schema_version: number;
   ops: Op[];
+}
+
+/**
+ * Changeset que el servidor NO aplicó, con el motivo (contrato con el cliente).
+ *
+ * `seq` alcanza como identidad: es monotónico y único por dispositivo, y es con eso que el cliente
+ * lo saca de su cola y lo pone en cuarentena. El `code` es ESTABLE — la pantalla de Sincronización
+ * decide con el código que llega, no parseando el texto.
+ */
+export interface RejectedChangesetDto {
+  seq: number;
+  code: string;
+  title: string;
+  detail?: string;
 }
 
 /** Fila cruda de sync_changesets tal como la lee el pull. */
@@ -87,44 +101,58 @@ export class SyncService {
     return { id: deviceId, push_token_registered: true };
   }
 
-  async push(body: { device_id: string; changesets: Changeset[] }) {
+  /**
+   * Recibe la cola de un dispositivo. Lo que no se puede aplicar se APARTA con su motivo; el resto
+   * sube.
+   *
+   * Antes, un solo changeset inaceptable tumbaba el push COMPLETO. El cliente hacía lo correcto
+   * —no borrar su cola— y reintentaba el mismo lote cada 60 segundos para siempre: la cola no
+   * volvía a drenar nunca, ni la parte sana. La escena real (hallazgo O-3): al operario le bajan
+   * el rol mientras está en el potrero, ya había cargado un servicio reproductivo y después 40
+   * pesadas, y al volver la señal el 403 se llevaba también las 40 pesadas que sí podía cargar.
+   * La única salida era `resetLocal`, que borra la base local entera, incluido lo que no se subió.
+   *
+   * Lo que NO cambió: la unidad es el changeset, entero o nada. Aceptar parte de uno dejaría al
+   * dispositivo creyendo que subió todo, y eso es peor que no subir.
+   */
+  async push(body: { device_id: string; changesets: Changeset[]; supports_quarantine?: boolean }) {
     const device = await this.assertDevice(body?.device_id);
     if (!Array.isArray(body.changesets) || !body.changesets.length)
       throw new BadRequestException({ code: 'sync.empty_push', title: 'changesets vacío' });
 
-    this.assertPuedeEscribir(body.changesets);
+    const { aplicables, rechazados } = this.clasificarChangesets(body.changesets);
+
+    /**
+     * Un cliente que NO declara cuarentena recibe el rechazo del push completo, igual que antes.
+     *
+     * No es cortesía con las versiones viejas: es la diferencia entre avisar y perder datos. El
+     * cliente saca de su cola lo que el servidor contestó con 2xx, así que un 200 con la lista de
+     * rechazados le haría borrar en silencio justo el changeset que hay que conservar. Mientras el
+     * APK se reparta a mano no hay forma de saber qué versión hay en el campo, así que la
+     * compatibilidad la DECLARA el cliente; el servidor no la supone.
+     */
+    if (rechazados.length && !body.supports_quarantine) throw this.excepcionDeRechazo(rechazados[0]);
 
     let accepted = 0;
     let deduped = 0;
     const conflicts: { type: string; entity_id: string; detail: string }[] = [];
 
-    for (const cs of [...body.changesets].sort((a, b) => a.seq - b.seq)) {
-      // Atómico: el changeset se registra y aplica completo, o nada (reintenta el cliente).
-      // db.tx() serializa la conexión y hace rollback si algo lanza.
-      const result = await this.db.tx(async (q) => {
-        const inserted = await q.one<{ id: string }>(
-          `INSERT INTO sync_changesets (tenant_id, sync_device_id, seq, hlc, operations, status, received_at, applied_at)
-           VALUES ($1,$2,$3,$4,$5,'applied',now(),now())
-           ON CONFLICT (sync_device_id, seq) DO NOTHING RETURNING id`,
-          [this.db.tenant, device.id, cs.seq, cs.hlc, JSON.stringify({ client_id: cs.id, schema_version: cs.schemaVersion, ops: cs.ops })],
-        );
-        if (!inserted) return { deduped: true as const, conflicts: [] };
-
-        const csConflicts: { type: string; entity_id: string; detail: string }[] = [];
-        for (const op of cs.ops ?? []) {
-          // Cada tabla la aplica el SyncHandler de su módulo dueño (ADR-0008);
-          // sync.service solo orquesta. Sin handler registrado → op no soportada.
-          const handler = this.handlers.get(op.table);
-          if (!handler) {
-            throw new BadRequestException({
-              code: 'sync.unsupported_op',
-              title: `Operación no soportada en v0: ${op.kind} sobre ${(op as any).table}`,
-            });
-          }
-          csConflicts.push(...(await handler.apply(q, op, inserted.id)));
-        }
-        return { deduped: false as const, conflicts: csConflicts };
+    for (const cs of [...aplicables].sort((a, b) => a.seq - b.seq)) {
+      const result = await this.aplicarChangeset(device.id, cs).catch((e) => {
+        /**
+         * Rechazo deliberado de un handler (400/403 con código), no un fallo de infraestructura.
+         *
+         * Hace falta además de la clasificación estática porque hay motivos que solo aparecen al
+         * aplicar: un handler que no acepta ese `kind` de operación sobre su tabla, o una
+         * validación de dominio. Antes cualquiera de los dos tumbaba el push entero y trancaba la
+         * cola igual que el 403 de permisos.
+         */
+        const motivo = this.rechazoDe(e);
+        if (!motivo || !body.supports_quarantine) throw e;
+        rechazados.push({ seq: cs.seq, ...motivo });
+        return null;
       });
+      if (result === null) continue; // apartado: la transacción no dejó nada aplicado
 
       if (result.deduped) {
         deduped++; // reintento del cliente → exactly-once
@@ -136,7 +164,44 @@ export class SyncService {
 
     await this.db.query(`UPDATE sync_devices SET last_sync_at = now(), updated_at = now() WHERE id = $1`, [device.id]);
     const cursor = await this.globalCursor();
-    return { accepted, deduped, conflicts, server_cursor: cursor };
+    return { accepted, deduped, rejected: rechazados, conflicts, server_cursor: cursor };
+  }
+
+  /**
+   * Registra y aplica UN changeset: entero o nada.
+   *
+   * `db.tx()` serializa la conexión y hace rollback si algo lanza, así que un changeset que falla
+   * no deja mitades — ni su propia fila en `sync_changesets`. Eso es lo que hace segura la
+   * cuarentena: lo apartado NO queda registrado como recibido, de modo que el mismo changeset se
+   * acepta sin más si el cliente lo reintenta cuando la causa desaparece (le devolvieron el rol,
+   * actualizó la app).
+   */
+  private aplicarChangeset(deviceId: string, cs: Changeset) {
+    return this.db.tx(async (q) => {
+      const inserted = await q.one<{ id: string }>(
+        `INSERT INTO sync_changesets (tenant_id, sync_device_id, seq, hlc, operations, status, received_at, applied_at)
+         VALUES ($1,$2,$3,$4,$5,'applied',now(),now())
+         ON CONFLICT (sync_device_id, seq) DO NOTHING RETURNING id`,
+        [this.db.tenant, deviceId, cs.seq, cs.hlc, JSON.stringify({ client_id: cs.id, schema_version: cs.schemaVersion, ops: cs.ops })],
+      );
+      const sinConflictos: { type: string; entity_id: string; detail: string }[] = [];
+      if (!inserted) return { deduped: true as const, conflicts: sinConflictos };
+
+      const csConflicts: { type: string; entity_id: string; detail: string }[] = [];
+      for (const op of cs.ops ?? []) {
+        // Cada tabla la aplica el SyncHandler de su módulo dueño (ADR-0008);
+        // sync.service solo orquesta. Sin handler registrado → op no soportada.
+        const handler = this.handlers.get(op.table);
+        if (!handler) {
+          throw new BadRequestException({
+            code: 'sync.unsupported_op',
+            title: `Operación no soportada en v0: ${op.kind} sobre ${(op as any).table}`,
+          });
+        }
+        csConflicts.push(...(await handler.apply(q, op, inserted.id)));
+      }
+      return { deduped: false as const, conflicts: csConflicts };
+    });
   }
 
   /** ¿El actor puede RECIBIR filas de esta tabla? Lo no declarado se filtra: la omisión deniega. */
@@ -167,41 +232,90 @@ export class SyncService {
   }
 
   /**
-   * El rol tiene que poder escribir CADA tabla que toca el push.
+   * Separa el push en lo que se puede aplicar y lo que no, sin tocar la base.
    *
-   * **Por qué hace falta acá y no alcanza con el interceptor.** El interceptor autoriza rutas, y
-   * `/sync/push` es UNA ruta bajo la capacidad `sincronizacion`, que todos los roles tienen porque
-   * sin ella el móvil no funciona. Adentro viajan escrituras a trece tablas distintas. Sin este
-   * chequeo el canal esquivaba la matriz entera: un veterinario recibía 403 en `PUT /animals/:id`
-   * y el MISMO cambio entraba por sync sin que nada lo mirara — verificado antes de arreglarlo, el
-   * animal quedaba renombrado.
+   * **Por qué la autorización vive acá y no alcanza con el interceptor.** El interceptor autoriza
+   * rutas, y `/sync/push` es UNA ruta bajo la capacidad `sincronizacion`, que todos los roles
+   * tienen porque sin ella el móvil no funciona. Adentro viajan escrituras a trece tablas
+   * distintas. Sin este chequeo el canal esquivaba la matriz entera: un veterinario recibía 403 en
+   * `PUT /animals/:id` y el MISMO cambio entraba por sync sin que nada lo mirara — verificado
+   * antes de arreglarlo, el animal quedaba renombrado.
    *
-   * **Se rechaza el push COMPLETO, no la operación.** Cada changeset ya es atómico por diseño («se
-   * registra y aplica completo, o nada»), y aceptar parcialmente dejaría al dispositivo creyendo
-   * que subió todo. Además un cliente legítimo solo captura lo que su rol permite: un push mixto
-   * es un bug del cliente o alguien probando, y en los dos casos la respuesta correcta es no
-   * aplicar nada.
+   * **La unidad de rechazo es el CHANGESET, nunca la operación.** Un changeset con una sola
+   * operación inaceptable se aparta completo: aceptar parte de él dejaría al dispositivo creyendo
+   * que subió todo. Lo que cambió respecto de la versión anterior no es la política, es el
+   * alcance — antes el rechazo se llevaba el push entero y con él la parte que sí se podía
+   * aplicar.
    *
-   * El mensaje dice QUÉ tabla faltó. Un 403 mudo en el canal de sync es de las cosas más difíciles
-   * de diagnosticar que existen: el trabajo del día ya está cargado en el teléfono.
+   * Todo lo que se mira acá es estático —la tabla, la capacidad del rol, la existencia del
+   * handler—, así que se decide ANTES de abrir una transacción.
    */
-  private assertPuedeEscribir(changesets: Changeset[]): void {
+  private clasificarChangesets(changesets: Changeset[]): { aplicables: Changeset[]; rechazados: RejectedChangesetDto[] } {
+    const aplicables: Changeset[] = [];
+    const rechazados: RejectedChangesetDto[] = [];
     for (const cs of changesets) {
-      for (const op of cs.ops ?? []) {
-        const cap = CAPACIDAD_DE_ESCRITURA[op.table as SyncTable];
-        if (!cap)
-          throw new BadRequestException({
-            code: 'sync.tabla_desconocida',
-            title: `La tabla «${op.table}» no participa del protocolo de sincronización`,
-          });
-        if (!actorPuede(cap, 'write'))
-          throw new ForbiddenException({
-            code: 'sync.sin_permiso',
-            title: 'Tu rol no puede sincronizar estos datos',
-            detail: `Escribir «${op.table}» requiere ${cap}.`,
-          });
-      }
+      const motivo = this.motivoDeRechazo(cs);
+      if (motivo) rechazados.push({ seq: cs.seq, ...motivo });
+      else aplicables.push(cs);
     }
+    return { aplicables, rechazados };
+  }
+
+  /**
+   * Por qué este changeset no se puede aplicar, o `null` si se puede.
+   *
+   * El mensaje dice QUÉ tabla faltó y el código es estable. Un 403 mudo en el canal de sync es de
+   * las cosas más difíciles de diagnosticar que existen: el trabajo del día ya está cargado en el
+   * teléfono y la persona necesita saber qué parte quedó afuera.
+   */
+  private motivoDeRechazo(cs: Changeset): Omit<RejectedChangesetDto, 'seq'> | null {
+    for (const op of cs.ops ?? []) {
+      const cap = CAPACIDAD_DE_ESCRITURA[op.table as SyncTable];
+      if (!cap)
+        return {
+          code: 'sync.tabla_desconocida',
+          title: `La tabla «${op.table}» no participa del protocolo de sincronización`,
+        };
+      if (!actorPuede(cap, 'write'))
+        return {
+          code: 'sync.sin_permiso',
+          title: 'Tu rol no puede sincronizar estos datos',
+          detail: `Escribir «${op.table}» requiere ${cap}.`,
+        };
+      // Una tabla declarada en la matriz pero sin handler registrado no la aplica nadie (ADR-0008).
+      // Se detecta con el resto de lo estático para que sea un changeset apartado y no un push
+      // caído: es el caso de una app vieja que emite una tabla que el servidor ya no atiende.
+      if (!this.handlers.get(op.table))
+        return {
+          code: 'sync.unsupported_op',
+          title: `Operación no soportada en v0: ${op.kind} sobre ${op.table}`,
+        };
+    }
+    return null;
+  }
+
+  /**
+   * El rechazo deliberado que trae una excepción, o `null` si no lo es.
+   *
+   * Solo 400 y 403 CON código: son las respuestas que el servidor elige dar porque el changeset no
+   * es aplicable, y volver a mandarlo igual daría el mismo resultado. Un 500, un timeout o una
+   * base caída no entran — ésos se propagan para que el cliente reintente, porque apartar un
+   * changeset sano por un problema del servidor sería pedirle a la persona que descarte trabajo
+   * bueno.
+   */
+  private rechazoDe(e: unknown): Omit<RejectedChangesetDto, 'seq'> | null {
+    if (!(e instanceof HttpException)) return null;
+    const status = e.getStatus();
+    if (status !== 400 && status !== 403) return null;
+    const cuerpo = e.getResponse() as { code?: string; title?: string; detail?: string } | string;
+    if (typeof cuerpo === 'string' || !cuerpo?.code) return null;
+    return { code: cuerpo.code, title: cuerpo.title ?? e.message, ...(cuerpo.detail ? { detail: cuerpo.detail } : {}) };
+  }
+
+  /** El rechazo como excepción HTTP, para el cliente que todavía no sabe apartar changesets. */
+  private excepcionDeRechazo(r: RejectedChangesetDto): HttpException {
+    const cuerpo = { code: r.code, title: r.title, ...(r.detail ? { detail: r.detail } : {}) };
+    return r.code === 'sync.sin_permiso' ? new ForbiddenException(cuerpo) : new BadRequestException(cuerpo);
   }
 
   async pull(deviceId: string, cursor: number, limit = 500): Promise<{ changesets: PulledChangesetDto[]; cursor: number }> {

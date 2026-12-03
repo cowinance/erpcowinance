@@ -5,7 +5,7 @@
  * registros sin serializar snapshots completos.
  */
 import * as SQLite from 'expo-sqlite';
-import type { Changeset, DeviceMutation, SerializedDevice } from '@cowinance/sync-core';
+import type { Changeset, DeviceMutation, QuarantinedChangeset, SerializedDevice } from '@cowinance/sync-core';
 import type { DeviceStorage, PersistedMeta } from './storage.types';
 import { crearColaDeEscritura } from './cola-de-escritura';
 
@@ -22,6 +22,13 @@ const SCHEMA = `
     PRIMARY KEY (table_name, event_id)
   );
   CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY, changeset TEXT NOT NULL);
+  -- Apartados por el servidor: salieron de la cola para que el resto drene, pero NO se borran.
+  -- Tabla propia y no una columna de la de pendientes a propósito: lo que está acá no se vuelve a
+  -- enviar solo, y mezclarlos invitaba a que un SELECT distraído los reenviara para siempre.
+  CREATE TABLE IF NOT EXISTS quarantine (
+    seq INTEGER PRIMARY KEY, changeset TEXT NOT NULL,
+    code TEXT NOT NULL, title TEXT NOT NULL, detail TEXT, at TEXT NOT NULL
+  );
 `;
 
 export function createStorage(): DeviceStorage {
@@ -62,6 +69,28 @@ export function createStorage(): DeviceStorage {
         if (m.seqs.length)
           await db.runAsync(`DELETE FROM pending WHERE seq IN (${m.seqs.map(() => '?').join(',')})`, ...m.seqs);
         break;
+      case 'quarantined':
+        for (const q of m.entries) {
+          await db.runAsync(
+            'INSERT OR REPLACE INTO quarantine (seq, changeset, code, title, detail, at) VALUES (?, ?, ?, ?, ?, ?)',
+            q.changeset.seq,
+            JSON.stringify(q.changeset),
+            q.code,
+            q.title,
+            q.detail ?? null,
+            q.at,
+          );
+        }
+        break;
+      case 'unquarantined':
+        // Reencolar primero: si la app muere entre las dos escrituras, el changeset aparece en las
+        // dos listas (se reenvía, el servidor deduplica por (device, seq)) en vez de en ninguna.
+        for (const cs of m.requeued) {
+          await db.runAsync('INSERT OR REPLACE INTO pending (seq, changeset) VALUES (?, ?)', cs.seq, JSON.stringify(cs));
+        }
+        if (m.seqs.length)
+          await db.runAsync(`DELETE FROM quarantine WHERE seq IN (${m.seqs.map(() => '?').join(',')})`, ...m.seqs);
+        break;
       case 'cursor':
         await setKv('cursor', String(m.cursor));
         break;
@@ -89,10 +118,13 @@ export function createStorage(): DeviceStorage {
     async loadDevice() {
       const deviceId = await getKv('device_id');
       if (!deviceId) return null;
-      const [rows, events, pending, seq, csCounter, cursor] = await Promise.all([
+      const [rows, events, pending, apartados, seq, csCounter, cursor] = await Promise.all([
         db!.getAllAsync<{ table_name: string; row_id: string; fields: string; versions: string }>('SELECT * FROM rows'),
         db!.getAllAsync<{ table_name: string; event_id: string; row: string }>('SELECT * FROM events'),
         db!.getAllAsync<{ changeset: string }>('SELECT changeset FROM pending ORDER BY seq'),
+        db!.getAllAsync<{ changeset: string; code: string; title: string; detail: string | null; at: string }>(
+          'SELECT changeset, code, title, detail, at FROM quarantine ORDER BY seq',
+        ),
         getKv('seq'),
         getKv('cs_counter'),
         getKv('cursor'),
@@ -103,6 +135,17 @@ export function createStorage(): DeviceStorage {
         csCounter: Number(csCounter ?? 0),
         cursor: Number(cursor ?? 0),
         pending: pending.map((p) => JSON.parse(p.changeset) as Changeset),
+        // Sobrevive al reinicio igual que la cola: lo apartado es trabajo de alguien esperando una
+        // decisión, y perderlo al cerrar la app sería descartarlo en silencio por la puerta de atrás.
+        quarantined: apartados.map(
+          (q): QuarantinedChangeset => ({
+            changeset: JSON.parse(q.changeset) as Changeset,
+            code: q.code,
+            title: q.title,
+            detail: q.detail ?? undefined,
+            at: q.at,
+          }),
+        ),
         rows: {},
         events: {},
       };
@@ -123,7 +166,7 @@ export function createStorage(): DeviceStorage {
     },
     async reset() {
       if (!db) return;
-      await db.execAsync('DELETE FROM kv; DELETE FROM rows; DELETE FROM events; DELETE FROM pending;');
+      await db.execAsync('DELETE FROM kv; DELETE FROM rows; DELETE FROM events; DELETE FROM pending; DELETE FROM quarantine;');
       cola.reiniciar();
     },
   };

@@ -32,7 +32,7 @@ el teléfono informa vacía.
 |---|---|---|---|
 | **O-1** | Lo capturado mientras sube la cola se borra de la cola | Se pierde hasta reiniciar la app. El contador dice «todo al día» | ✅ corregido |
 | **O-2** | Dos sincronizaciones a la vez pueden revocar la sesión entera | Queda afuera y necesita señal **y** la contraseña para volver | ✅ corregido |
-| **O-3** | Un changeset que el servidor no acepta tranca la cola para siempre | Nada sube nunca más. Se reintenta cada 60 s sin avanzar | abierto |
+| **O-3** | Un changeset que el servidor no acepta tranca la cola para siempre | Nada sube nunca más. Se reintenta cada 60 s sin avanzar | ✅ corregido |
 | **O-4** | Si falla la escritura en SQLite, nadie se entera | Disco lleno → la captura vive solo en memoria y muere al cerrar | ✅ corregido |
 | **O-5** | No hay tope a la deriva del reloj del teléfono | Un teléfono con la hora adelantada gana todo conflicto para siempre | abierto |
 | **O-6** | El pull no drena: trae 500 changesets por sincronización | Tras semanas sin señal, los datos llegan de a tandas | abierto |

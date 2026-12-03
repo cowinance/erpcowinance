@@ -62,11 +62,44 @@ export interface SyncConflict {
   changesetId: string;
 }
 
+/**
+ * Changeset que el servidor NO aplicó, con el motivo. Espejo del `RejectedChangesetDto` de la API.
+ *
+ * El `code` es estable y es con lo que decide la UI; el `title` es para mostrar. `seq` identifica
+ * el changeset dentro del dispositivo.
+ */
+export interface RejectedChangeset {
+  seq: number;
+  code: string;
+  title: string;
+  detail?: string;
+}
+
 export interface PushResult {
   accepted: number;
   deduped: number;
+  /**
+   * Lo que el servidor apartó en lugar de aplicar. Opcional a propósito: un servidor viejo —o un
+   * transporte de prueba— no lo manda, y la ausencia significa «no apartó nada», no «se perdió».
+   */
+  rejected?: RejectedChangeset[];
   conflicts: SyncConflict[];
   serverCursor: number;
+}
+
+/**
+ * Changeset APARTADO en el dispositivo: el servidor lo rechazó con un motivo y no se va a aceptar
+ * por reintentarlo igual, así que sale de la cola para que el resto pueda subir.
+ *
+ * Sigue estando: no se descarta sin un acto explícito de la persona. Es el trabajo de alguien.
+ */
+export interface QuarantinedChangeset {
+  changeset: Changeset;
+  code: string;
+  title: string;
+  detail?: string;
+  /** Cuándo lo rechazó el servidor (ISO). */
+  at: string;
 }
 
 export interface PullResult {
