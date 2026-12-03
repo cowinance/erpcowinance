@@ -32,6 +32,7 @@ demuestra. Las sospechas sin evidencia no entran; si algo se cree pero no se mid
 | [DT-17](#dt-17) | Borrar una organización publicaría su catálogo privado | Baja | Chico |
 | [DT-18](#dt-18) | Lo apartado sigue viéndose aplicado en el teléfono | Baja | Grande |
 | [DT-19](#dt-19) | La foto de un animal que el servidor no conoce exige un toque | Baja | Chico |
+| [DT-20](#dt-20) | La venta no deja elegir de qué galpón sale la mercadería | Media | Medio |
 
 ---
 
@@ -441,6 +442,37 @@ bucle silencioso y un botón, el botón: la pantalla dice exactamente qué hacer
 **Cómo se arreglaría bien.** Reintentar una vez cuando el alta de **ese** animal se confirma
 aplicada, no en cada sync. Exige que la cola de fotos sepa del resultado del push changeset por
 changeset, que hoy no sabe y no debería tener que saber.
+
+---
+
+<a id="dt-20"></a>
+
+## DT-20 · La venta no deja elegir de qué galpón sale la mercadería
+
+**Gravedad: media.** No se pierde plata ni se descuadra el kardex, pero hay una decisión del
+productor que el sistema toma por él y que no siempre puede acertar.
+
+**La evidencia.** `sale_lines` no tiene `warehouse_id`. Al entregar, el depósito de salida lo elige
+`InventoryService.resolveSourceWarehouseInTx`: el que tiene más saldo de ese ítem. Sanidad sí acepta
+un depósito indicado (`opts.warehouseId`); ventas no tiene por dónde pasarlo.
+
+**Por qué la elección automática alcanza casi siempre.** Como la salida no se parte entre
+depósitos, «el que tenga saldo suficiente» y «el que tenga más saldo» son el mismo depósito. Con un
+solo galpón con saldo —el caso normal— no hay nada que elegir.
+
+**Dónde no alcanza.** Dos galpones con saldo de sobra y el camión cargado en el que NO tiene más
+saldo. El sistema descuenta del otro y el kardex deja de coincidir con el piso, exactamente la
+falla que la elección por saldo vino a arreglar, solo que ahora en un caso más angosto. No hay
+forma de corregirlo desde la pantalla.
+
+**Por qué quedó fuera.** Hasta que la elección automática fue correcta, un `warehouse_id` por línea
+habría sido un campo **obligatorio** para poder entregar. Ahora es un *override*: «por defecto sale
+del galpón con saldo, y podés cambiarlo». Es la diferencia entre un campo que estorba y uno que
+sirve, y es la razón por la que este orden —primero la regla, después el override— fue el correcto.
+
+**Qué exige.** Migración de `sale_lines`, el parámetro ya existente de
+`resolveSourceWarehouseInTx` cableado desde ventas, y el selector en el formulario de web y de
+móvil. Vertical propio; no es un agregado al arreglo de la elección.
 
 ---
 
