@@ -6,7 +6,7 @@ import { join } from 'path';
 import { bootstrapCatalogs, seedDemo } from './seed';
 import { asFarmDate, farmToday, safeTimeZone } from '@cowinance/domain';
 import { requestContext, type AuthContext } from '../common/request-context';
-import { RLS_TABLES, platformMigration, rlsMigration } from './rls';
+import { RLS_TABLES, platformMigration, rlsMigration, sharedCatalogMigration } from './rls';
 import { ROLE_PRIVILEGES_SQL, assessRolePrivileges, type RolePrivileges } from './role-privileges';
 import { checksumOf, loadMigrations, recordBaseline, resolveDbPath, runMigrations } from './migrations';
 import type { Q } from './query';
@@ -137,6 +137,13 @@ export class DbService implements OnModuleInit {
       // había que acordarse de sumar al activar cada módulo — y olvidarse dejaba la tabla en
       // deny-all silencioso.
       await this.db.exec(rlsMigration());
+
+      // Catálogos con base común (razas, diagnósticos…): `tenant_id` nullable, donde NULL es la
+      // base que comparten todas las fincas. La política estándar los escondería enteros, así que
+      // llevan la suya — ver `SHARED_CATALOG_TABLES`. Va ANTES de `bootstrapCatalogs`, que es
+      // quien siembra esas filas globales y por lo tanto tiene que encontrarse la política ya
+      // puesta y no una tabla que a mitad del arranque cambia de reglas.
+      await this.db.exec(sharedCatalogMigration());
 
       // Plano de plataforma (panel del dueño de Cowinance): policies convergentes igual que las de
       // tenant, y por el mismo motivo — se generan desde una lista y tienen que seguirla. Va

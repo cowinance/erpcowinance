@@ -2,8 +2,9 @@
 
 Lo que hay que saber antes de tocar este repositorio. Para agentes de IA y para personas nuevas.
 
-**Verificado contra el código el 12 de noviembre de 2026** (`2a5ad4e`). Si un número de acá no
-coincide con lo que medís, creele a la medición y corregí este archivo.
+**Verificado contra el código el 12 de noviembre de 2026** (`2a5ad4e`); los números de tablas y de
+aislamiento, remedidos el 2 de diciembre de 2026. Si un número de acá no coincide con lo que medís,
+creele a la medición y corregí este archivo.
 
 ---
 
@@ -14,7 +15,8 @@ web y desde un teléfono **sin señal**, sincronizando cuando la haya.
 
 ```
 40 módulos de API · 490 rutas · 80 páginas web · 17 pantallas móviles
-143 tablas, 142 con RLS forzada · 13 sincronizables offline · 35 migraciones
+169 tablas (143 en el DDL canónico), 153 con `tenant_id` y todas clasificadas
+13 tablas sincronizables offline · 35 migraciones
 ```
 
 **No es un proyecto temprano.** Está construido. Lo que falta es validarlo con uso real: ver
@@ -72,7 +74,7 @@ npm run api                 # API en desarrollo
 npm run web                 # Web en desarrollo
 npm run mobile              # Móvil en el navegador (harness)
 npm test                    # Suite completa (vitest)
-npm run audit:arch          # 15 invariantes + typecheck + tests + lint. LA puerta
+npm run audit:arch          # 17 invariantes + typecheck + tests + lint. LA puerta
 npm run verify:rls          # RLS contra PostgreSQL real, rol no privilegiado
 npm run verify:permisos     # Matriz de permisos contra una API corriendo
 npm run verify:backup       # Respaldo y restauración, ciclo completo
@@ -80,11 +82,11 @@ npm run build               # Build de todos los workspaces
 ```
 
 **`npm run audit:arch` es la puerta.** Corre typecheck de los cinco paquetes, la suite entera, el
-linter del móvil y 15 invariantes. Si pasa, el cambio es defendible.
+linter del móvil y 17 invariantes. Si pasa, el cambio es defendible.
 
 ---
 
-## Los 15 invariantes que bloquean
+## Los 17 invariantes que bloquean
 
 No son estilo. Cada uno existe porque algo se rompió antes:
 
@@ -101,6 +103,8 @@ No son estilo. Cada uno existe porque algo se rompió antes:
 | Cero ciclos de dependencia | madge |
 | Ningún servicio de API supera 1.000 líneas | — |
 | Ningún archivo del móvil supera 800 líneas | — |
+| **Toda tabla con `tenant_id` está clasificada en `rls.ts`** | Olvidarla es una fuga entre fincas, y no rompe nada visible |
+| Toda exención de RLS tiene su motivo escrito | Una exención sin motivo es igual a un descuido |
 
 Cuando un gate bloquea, **el arreglo es cortar por una costura real, no subir el techo.**
 
@@ -108,21 +112,35 @@ Cuando un gate bloquea, **el arreglo es cortar por una costura real, no subir el
 
 ## Multi-tenancy: lo que no se negocia
 
-El aislamiento entre fincas es RLS de PostgreSQL, **forzada**, sobre 142 tablas.
+El aislamiento entre fincas es RLS de PostgreSQL, **forzada**. Remedido el 2026-12-02: de las **153
+tablas con `tenant_id`** (esquema canónico más las migraciones), 142 llevan la política estándar, 5
+la de catálogo compartido, 2 una política bespoke con excepción de worker, y 4 están exentas con el
+motivo escrito.
 
-> **De dónde sale el 142:** `RLS_TABLES.length`, que es lo que la API escribe en su propio log al
-> arrancar. El esquema canónico declara 143 tablas; la diferencia no es un descuido, son los
-> catálogos globales. Este archivo dijo 143 durante dos semanas por un error de conteo —un nombre
-> de tabla citado DENTRO de un comentario— y nadie lo notó, que es el argumento para contar con
-> una medición y no con la vista.
+> **De dónde salen los números:** el 142 es `RLS_TABLES.length`, que es lo que la API escribe en su
+> propio log al arrancar; el resto lo cuenta el gate `audit:arch` sobre el DDL y las 35 migraciones.
+> El esquema canónico declara 143 tablas, y «143 tablas» y «142 con la política estándar» son
+> ciertas las dos, de cosas distintas. Este archivo dijo «143 con RLS» durante dos semanas por un
+> error de conteo —un nombre de tabla citado DENTRO de un comentario— y nadie lo notó. El gate
+> descarta los comentarios antes de contar, precisamente por eso: la lección no fue el número, fue
+> que hay que medirlo de forma reproducible y no contarlo a la vista.
 
-- **La fuente única es `apps/api/src/db/rls.ts`** (`RLS_TABLES`). No se duplica esa lista en
-  ningún lado: la consumen el arranque de la app y `verify:rls`, y si divergieran la verificación
-  pasaría sobre políticas distintas de las que corren.
-- **Una tabla nueva con `tenant_id` va a esa lista.** Si no, queda sin aislar y cualquier finca ve
-  los datos de otra.
+- **La fuente única es `apps/api/src/db/rls.ts`.** No se duplica en ningún lado: la consumen el
+  arranque de la app y `verify:rls`, y si divergieran la verificación pasaría sobre políticas
+  distintas de las que corren.
+- **Toda tabla con `tenant_id` tiene que estar CLASIFICADA ahí, y hay tres destinos** — el gate
+  `audit:arch` falla con el nombre de la tabla si falta uno:
+  - `RLS_TABLES` → política estándar `tenant_isolation`. Lo normal.
+  - `SHARED_CATALOG_TABLES` → `tenant_id` **nullable** con base común (razas, diagnósticos). La
+    estándar las escondería enteras: `tenant_id = NULL` no da true. Llevan
+    `shared_catalog_read`/`shared_catalog_write`, que dejan ver la base común más lo propio y
+    escribir solo lo propio.
+  - `RLS_EXEMPT_TABLES` → sin política, **con el motivo escrito al lado** (plano de identidad:
+    el login resuelve el tenant leyendo esas tablas, así que no puede filtrar por él).
 - Los catálogos globales (especies, categorías, unidades) **no** tienen `tenant_id` a propósito.
-  Los extensibles por tenant (razas, diagnósticos) lo tienen nullable: NULL es la base común.
+- **Que una tabla no esté en ninguna lista no se distingue de un olvido**, y el olvido no rompe
+  nada visible: en dev PGlite es superusuario y saltea toda RLS. Por eso es un gate y no una
+  convención.
 
 > Si tu cambio toca una tabla nueva, `npm run verify:rls` **tiene** que seguir pasando. Es la
 > diferencia entre un bug y una fuga de datos entre clientes.

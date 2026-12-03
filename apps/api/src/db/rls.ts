@@ -138,7 +138,9 @@ export const RLS_TABLES = [
   'task_recurrences',
   'calendar_events',
   // user_role_assignments queda SIN RLS: el login resuelve el tenant del
-  // usuario ANTES de tener contexto de tenant (plano de identidad)
+  // usuario ANTES de tener contexto de tenant (plano de identidad). Su motivo, y el de TODA otra
+  // tabla con `tenant_id` que no está en esta lista, se escribe abajo: en SHARED_CATALOG_TABLES
+  // (catálogos con base común) o en RLS_EXEMPT_TABLES (sin política alguna).
   'sync_devices',
   'sync_changesets',
   'sync_conflicts',
@@ -257,6 +259,134 @@ export function rlsMigration(only?: readonly string[]): string {
         WITH CHECK (tenant_id = ${TENANT_GUC});`,
   ).join('\n');
 }
+
+// ───────────────────────────────────────────────────────────────────────────────────────────────
+// CATÁLOGOS CON BASE COMÚN — la política estándar no sirve, y no tener ninguna tampoco.
+// ───────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Catálogos con `tenant_id` NULLABLE: NULL es la base común que siembra `bootstrapCatalogs`, y
+ * cada finca puede agregar las suyas encima.
+ *
+ * **Por qué NO entran en RLS_TABLES.** La política estándar compara `tenant_id = app.tenant_id`, y
+ * contra una fila con `tenant_id IS NULL` eso no da false: da NULL, que tampoco deja pasar la fila.
+ * Aplicarla acá esconde la base común a TODO el mundo — 21 razas, 12 diagnósticos — y el síntoma
+ * sería un desplegable vacío, no un error que alguien pueda buscar.
+ *
+ * **Por qué tampoco quedan SIN política, que es como estaban.** «Exenta» significaba literalmente
+ * sin RLS. Una finca que agrega la raza «Mestizo Llanero» o el diagnóstico «Mal de cadera» la
+ * escribe con su `tenant_id`, y cualquier consulta que se olvide del
+ * `(tenant_id IS NULL OR tenant_id = $1)` devuelve también las de las otras fincas. El filtro
+ * estaba puesto en casi todos los lugares que leen estas tablas, pero era convención, no motor: al
+ * siguiente que las lea no lo frena nada. Y ya había uno que se lo olvidó — `requireRef` de
+ * `semen.service`, que por filtrar de más rechazaba las 21 razas base con un 404.
+ *
+ * Comprobado sobre PostgreSQL real (`npm run verify:rls`), no deducido: sin política, el tenant A
+ * ve la raza propia del tenant B y además puede BORRAR la base común de toda la plataforma. Con la
+ * política estándar en su lugar, la base común desaparece y `bootstrapCatalogs` falla con
+ * «new row violates row-level security policy»: la API no arranca.
+ *
+ * La forma que sí sirve son DOS políticas, y la separación es el punto:
+ *
+ *  · `shared_catalog_read` (FOR SELECT) deja ver la base común MÁS lo propio. Nunca lo de otra
+ *    finca — que es lo único que cambia respecto de no tener política.
+ *  · `shared_catalog_write` (FOR ALL) deja escribir SOLO filas propias, o filas globales cuando no
+ *    hay tenant en contexto. Esa segunda mitad no es un agujero: es `bootstrapCatalogs`, que
+ *    siembra la base común con `tenant_id` NULL por la conexión de SERVICIO en el arranque, antes
+ *    de que exista contexto de ninguna finca. Sin esa cláusula el arranque se cae en producción y
+ *    NO en desarrollo (PGlite conecta como superusuario y saltea la RLS), que es la peor forma de
+ *    romperse. Y al revés: una sesión CON tenant no puede crear ni borrar filas globales, así que
+ *    una finca no puede tocarle el catálogo a las demás.
+ *
+ * El `USING` de la de escritura no es redundante con su `WITH CHECK`: `USING` decide qué filas
+ * puede ALCANZAR un UPDATE o un DELETE. Sin él, un `DELETE FROM breeds WHERE id = …` sobre una raza
+ * global pasaría —la de lectura ya la hace visible— y una finca podría borrarle el catálogo a todas.
+ *
+ * `roles` tiene base común igual y NO está acá: se lee en el login, antes de que haya tenant. Ver
+ * `RLS_EXEMPT_TABLES`.
+ */
+export const SHARED_CATALOG_TABLES = [
+  // Extensibles por tenant y EN USO: `catalogs.service` las lista y deja agregar/borrar las
+  // propias; `herd`, `health`, `lab` y `genetics` las leen con el filtro a mano.
+  'breeds',
+  'diagnoses',
+  // Dormidas, con política desde el día uno por el mismo motivo que las dormidas de RLS_TABLES:
+  // el día que alguien las use, el aislamiento ya está puesto y no depende de que se acuerde.
+  // El propio DDL declara la intención: exchange_rates es «fuente central + overrides por tenant»
+  // y market_prices son «precios de referencia» — base común con agregados de cada finca.
+  'exchange_rates',
+  'market_prices',
+  // courses: capacitación publicada por Cowinance (global) más los cursos propios de cada finca.
+  // `course_modules` y `course_enrollments` YA llevan la política estándar (su tenant_id no es
+  // nullable), así que sin esto el curso era la única pieza del módulo sin aislar.
+  'courses',
+];
+
+/**
+ * Lo que una sesión puede ESCRIBIR en un catálogo compartido: lo propio, o lo global cuando no hay
+ * tenant en contexto (el arranque). Ver el comentario de `SHARED_CATALOG_TABLES` para el porqué de
+ * la segunda mitad.
+ */
+const CATALOG_WRITABLE = `(tenant_id = ${TENANT_GUC} OR (tenant_id IS NULL AND ${TENANT_GUC} IS NULL))`;
+
+/**
+ * Políticas de los catálogos compartidos. Convergente y con la misma firma que `rlsMigration()`
+ * —incluido el `only` que usa `verify:rls`— porque se aplica en el mismo momento del arranque.
+ */
+export function sharedCatalogMigration(only?: readonly string[]): string {
+  const targets = only ? SHARED_CATALOG_TABLES.filter((t) => only.includes(t)) : SHARED_CATALOG_TABLES;
+  return targets
+    .map(
+      (t) => `
+      ALTER TABLE "${t}" ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE "${t}" FORCE ROW LEVEL SECURITY;
+      DROP POLICY IF EXISTS tenant_isolation_${t} ON "${t}";
+      DROP POLICY IF EXISTS tenant_isolation ON "${t}";
+      DROP POLICY IF EXISTS shared_catalog_read ON "${t}";
+      CREATE POLICY shared_catalog_read ON "${t}" FOR SELECT
+        USING (tenant_id IS NULL OR tenant_id = ${TENANT_GUC});
+      DROP POLICY IF EXISTS shared_catalog_write ON "${t}";
+      CREATE POLICY shared_catalog_write ON "${t}"
+        USING ${CATALOG_WRITABLE}
+        WITH CHECK ${CATALOG_WRITABLE};`,
+    )
+    .join('\n');
+}
+
+/**
+ * Tablas con `tenant_id` que a propósito NO llevan NINGUNA política — ni la estándar ni la de
+ * catálogo compartido.
+ *
+ * El motivo va acá, como dato y no como comentario, por dos razones: es lo que se mira al agregar
+ * una tabla, y es lo que imprime el gate de cobertura (`scripts/audit-arch.mjs`) cuando una tabla
+ * nueva con `tenant_id` no está clasificada. Antes esta lista vivía duplicada en el guardarraíl de
+ * la suite, que es justo el error que el encabezado de este archivo advierte: dos copias de la
+ * misma verdad, verificando cosas distintas.
+ *
+ * La lista es corta a propósito. «No la usa nadie todavía» NO es un motivo: las tablas dormidas
+ * llevan política igual (ver el bloque de dormidas en `RLS_TABLES`).
+ */
+export const RLS_EXEMPT_TABLES: Record<string, string> = {
+  user_role_assignments:
+    'Plano de IDENTIDAD. El login lee esta tabla para resolver a qué finca pertenece el usuario, ' +
+    'o sea ANTES de que exista un tenant con el que filtrar. La migración 0008 apaga la RLS que ' +
+    'traía el DDL canónico justamente por esto: habilitada sin política también deniega todo, y ' +
+    'en producción (rol no privilegiado) eso dejaba el login roto mientras en dev funcionaba.',
+  roles:
+    'Plano de IDENTIDAD, y además con base común (los 6 roles de sistema tienen tenant_id NULL). ' +
+    'No va ni a RLS_TABLES ni a SHARED_CATALOG_TABLES: `assignmentsOf`/`assignmentOf` hacen JOIN ' +
+    'con roles durante el login, sin tenant en contexto. Con cualquier política filtrante, un rol ' +
+    'A MEDIDA (tenant_id del cliente, que es para lo que la columna es nullable) quedaría ' +
+    'invisible en ese JOIN y la fila se caería: el usuario pasaría a «no tenés acceso». Hoy todos ' +
+    'los roles son globales, así que la política no rompería nada HOY y explotaría el día que ' +
+    'alguien use la función. Una mina así es peor que la exención.',
+  auth_refresh_tokens:
+    'Plano de IDENTIDAD, misma razón que user_role_assignments: el refresh se valida por `jti` ' +
+    'antes de saber de qué finca es la sesión.',
+  event_outbox:
+    'La procesa un worker cross-tenant DESPUÉS del commit: no hay request ni tenant fijado, así ' +
+    'que una política por tenant le devolvería cero filas y la bandeja no se drenaría nunca.',
+};
 
 // ───────────────────────────────────────────────────────────────────────────────────────────────
 // PLANO DE PLATAFORMA — lectura cross-tenant para el panel del dueño de Cowinance.
